@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>DeskPet</RootNamespace>
+    <AssemblyName>DeskPet</AssemblyName>
+    <Version>2.7.6</Version>
+    <Product>桌宠</Product>
+    <Description>会用四视图转身、按序列帧横走 / 迎面走 / 背身走 / 待机 / 悬空 / 爬墙 / 荡秋千的 Windows 桌面宠物</Description>
+    <ApplicationIcon>assets\app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <SatelliteResourceLanguages>none</SatelliteResourceLanguages>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <!-- 四视角透明立绘：编译时嵌进 exe；exe 旁边放 assets\oc4\*.png 可以覆盖 -->
+  <ItemGroup>
+    <EmbeddedResource Include="assets\oc_climb\*.png" />
+    <EmbeddedResource Include="assets\oc4\*.png" />
+    <!-- 侧身走路序列帧（12 帧），走路时播这套，比整图晃更不像滑行 -->
+    <EmbeddedResource Include="assets\oc_side\*.png" />
+    <!-- 正面待机序列帧（10 帧，呼吸 + 眨眼） -->
+    <EmbeddedResource Include="assets\oc_idle\*.png" />
+    <!-- 被鼠标拎起时的悬空序列帧（8 帧） -->
+    <EmbeddedResource Include="assets\oc_lift\*.png" />
+    <!-- 纵向行走：正面朝镜头走来 / 背对镜头走开（各 12 帧），上下走时用 -->
+    <EmbeddedResource Include="assets\oc_walk_front\*.png" />
+    <EmbeddedResource Include="assets\oc_walk_back\*.png" />
+    <!-- 眼神跟随：正面帧抠出来的「瞳孔 + 高光」两层贴片，缺了就不画眼珠 -->
+    <EmbeddedResource Include="assets\eye\*.png" />
+    <EmbeddedResource Include="assets\oc_sit\*.png" />
+    <!-- 被摸头时的反应序列帧（40 帧，闭眼 + 歪头，绿幕视频抽帧 + 光流插帧） -->
+    <EmbeddedResource Include="assets\oc_pat\*.png" />
+  </ItemGroup>
+
+</Project>
+
+
