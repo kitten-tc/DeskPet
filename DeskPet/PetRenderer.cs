@@ -20,8 +20,18 @@ public static class PetRenderer
     /// </summary>
     public const float CanvasHeight = 412f;
 
-    /// <summary>人物在逻辑画布上的高度（240），剩下的是头顶留白和脚底留白。</summary>
+    /// <summary>
+    /// 人物在逻辑画布上的高度（240），剩下的是头顶留白和脚底留白。
+    /// 不管形象包的画布是 384×768 还是别的尺寸，人物在桌面上最终都占这么高——
+    /// 素材画布多大只影响换算比例（见 <see cref="ArtScale"/>）。
+    /// </summary>
     public const float LogicalCharHeight = 240f;
+
+    /// <summary>素材像素 → 逻辑像素的比例。人物在画布里占得越高，这个数越小。</summary>
+    public static float ArtScale => LogicalCharHeight / Math.Max(1f, SkinCatalog.Current.ContentHeight);
+
+    /// <summary>头顶离脚底多远（逻辑像素），气泡锚点和摸头判定框都按它算。</summary>
+    public static float HeadTopLogical => SkinCatalog.Current.HeadTopFromFoot * ArtScale;
 
     /// <summary>脚底在逻辑画布上的 y（394 / 412，底下留 18 给秋千的板）。</summary>
     public const float LogicalFootY = 394f;
@@ -53,13 +63,17 @@ public static class PetRenderer
         float squashY = rig?.SquashY ?? 1f;
 
         // 渲染时原点挪到了脚底（height*BaselineRatio），素材脚底对在原点，
-        // 所以头顶在原点坐标里是 -240，不是 +154；配合挤压（绕脚底缩放）就是 -240*sy
-        float yLogical = -LogicalCharHeight * squashY + lift + reach - bob;
+        // 所以头顶在原点坐标里是「头顶到脚底」的负值（默认形象是 -240，不是 +154）；
+        // 配合挤压（绕脚底缩放）就是 -头顶高 * sy
+        float yLogical = -HeadTopLogical * squashY + lift + reach - bob;
         return height * BaselineRatio + yLogical * logicalToWindow;
     }
 
     /// <summary>人物中心在窗口里的竖直位置（0~1）。秋千按它把"支点下垂点"换成窗口左上角。</summary>
     public const float CenterRatio = (LogicalFootY - LogicalCharHeight * 0.5f) / CanvasHeight;
+
+    /// <summary>点哪儿算"上半身"（摸头）、点哪儿算"下半身"（戳一戳）的分界线。</summary>
+    public static float BodySplitRatio => (LogicalFootY - HeadTopLogical * 0.5f) / CanvasHeight;
 
     /// <summary>对话气泡的尾巴尖指向头顶（逻辑 y ≈ 134）。</summary>
     public const float BubbleAnchorRatio = 0.325f;
@@ -76,12 +90,14 @@ public static class PetRenderer
             return Rectangle.Empty;
         }
 
-        float charHeightWindow = LogicalCharHeight * height / CanvasHeight;
-        int halfW = Math.Max(10, (int)MathF.Round(width * 0.22f));
-        // 往上多留 4%：头顶的呆毛比"身高"还高一点，从正上方摸下来别落空
-        int top = (int)MathF.Round(headTopWindowY - charHeightWindow * 0.04f);
-        // 脑袋大约占身高的三成（Q 版约 4 头身），下沿再放 3% 容错
-        int h = Math.Max(14, (int)MathF.Round(charHeightWindow * 0.33f));
+        SkinDefinition skin = SkinCatalog.Current;
+        // 素材像素换算到窗口像素：先按"人物在画布里占多高"缩到逻辑尺寸，再按窗口大小缩一遍
+        float pixelPerArt = height / CanvasHeight * ArtScale;
+        // 往上多留一点：头顶的呆毛比"身高"还高，从正上方摸下来别落空
+        int top = (int)MathF.Round(headTopWindowY - skin.HeadTopFromFoot * skin.HeadTopOvershoot * pixelPerArt);
+        // 脑袋大约占身高的三成（Q 版约 4 头身），下沿再放一点容错
+        int halfW = Math.Max(10, (int)MathF.Round(skin.HeadHalfWidth * pixelPerArt));
+        int h = Math.Max(14, (int)MathF.Round(skin.HeadTopFromFoot * skin.HeadHeightRatio * pixelPerArt));
         return new Rectangle((int)MathF.Round(width * 0.5f) - halfW, top, halfW * 2, h);
     }
 
@@ -92,7 +108,7 @@ public static class PetRenderer
     /// 正面看就是一个坐着的人的剪影。放到 0.34（胯）反而像一块板横在腰上把人截成两段——
     /// Q 版人物没有腰身，胯和腰是同一个位置，板放那儿只能读出"拦腰一棍"。
     /// </summary>
-    public const float SeatDropRatio = 0.27f;
+    public static float SeatDropRatio => SkinCatalog.Current.SeatDropRatio;
 
     /// <summary>
     /// 荡秋千时整个人物往上顶多少（逻辑像素）。
@@ -104,8 +120,28 @@ public static class PetRenderer
     /// 窗口再往上荡 20 像素就把头切掉了（v2.6.0 实机上第一版就是这样）。
     /// 394 = 窗口内脚底高度（BaselineRatio×CanvasHeight），250.7 = 素材上沿到脚底（752×240/720）。
     /// </summary>
-    public const float SwingHangLift = 113.3f;
+    public static float SwingHangLift => SkinCatalog.Current.SwingHangLift;
 
+
+    /// <summary>
+    /// 静图呼吸的强度（-1~1）。只有当这个形象"没有待机序列帧"、并且现在的状态本来就是站着的时候才给，
+    /// 走路 / 被拎 / 爬墙 / 荡秋千的时候混进来会变成莫名其妙的抖。
+    /// </summary>
+    private static float? BreathAmount(PetBrain pet)
+    {
+        if (SpriteAssets.Instance.IdleFrames.Length > 0)
+        {
+            return null;
+        }
+
+        if (pet.State is not (PetState.Idle or PetState.Happy or PetState.Sleep or PetState.Jump))
+        {
+            return null;
+        }
+
+        // 3.2 秒一次，和原来待机帧一轮（1.583 秒两次呼吸）差不多的观感
+        return MathF.Sin(pet.TotalTime * MathF.PI * 2f / 3.2f);
+    }
 
     public static void Render(
         Graphics g,
@@ -160,6 +196,14 @@ public static class PetRenderer
             if (rig is not null)
             {
                 g.ScaleTransform(rig.SquashX, rig.SquashY);
+            }
+
+            // 形象包没带待机序列帧时，不能让它像一张贴纸钉在桌面上：
+            // 拿同一张静图做极轻的"呼吸"（纵向 0.9%、横向 -0.6%），绕脚底缩放，脚不会离开地面。
+            // 幅度小到只在盯着看时才发现 —— 目的是"它是活的"，不是"它在动"。
+            if (BreathAmount(pet) is { } breath && MathF.Abs(breath) > 0.001f)
+            {
+                g.ScaleTransform(1f - 0.006f * breath, 1f + 0.009f * breath);
             }
 
             // 跳跃上浮（大脑给的是物理像素，换算回逻辑像素）
@@ -225,11 +269,11 @@ public static class PetRenderer
                 g.TranslateTransform(0f, pivotSpin);
             }
 
-            // 进入立绘素材坐标（384×768），脚底 (192,752) 对回原点
-            float artScale = LogicalCharHeight / SpriteAssets.ContentHeight;
+            // 进入立绘素材坐标（默认 384×768，脚底 192,752），脚底对回原点
+            float artScale = ArtScale;
 
             g.ScaleTransform(artScale, artScale);
-            g.TranslateTransform(-SpriteAssets.FootX, -SpriteAssets.FootY);
+            g.TranslateTransform(-SpriteAssets.Instance.Skin.ViewFootX, -SpriteAssets.Instance.Skin.ViewFootY);
             SpritePainter.Draw(g, pet, rig);
         
         }

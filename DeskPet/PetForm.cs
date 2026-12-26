@@ -11,60 +11,10 @@ namespace DeskPet;
 /// </summary>
 public sealed class PetForm : LayeredWindow
 {
-    // 台词都在这里，想换直接改数组即可。
-    private static readonly string[] IdleLines =
-    {
-        "嗯？在忙吗",
-        "我就站在这儿，不吵你",
-        "今天的桌面还算干净嘛",
-        "记得起来走两步，坐久了腰疼",
-        "别一直盯着我看，我会不好意思的",
-        "有点无聊…陪我说句话吧",
-        "喝水提醒：现在就是好时机",
-        "偷偷说一句：你其实很厉害",
-        "要不要休息一小会儿",
-        "工作再忙也要按时吃饭呀",
-        "我刚刚是不是走得有点快",
-        "窗外的光看起来不错",
-        "有需要就喊我一声",
-        "今天也陪着你",
-        "鼠标好忙呀，我看得眼睛都花了",
-        "嘿嘿，我在偷看你工作"
-    };
+    // 台词原来写在这里（IdleLines / PatLines / PokeLines / PickLines / ThrowLines）。
+    // v2.8 起搬去了 LineLibrary：形象包可以自带一套台词，用户也能在界面上改，
+    // 三者优先级是「用户改过的 → 包里的 → 程序默认」，程序默认就是原来那几组原文。
 
-    private static readonly string[] PatLines =
-    {
-        "嘿嘿…好舒服",
-        "再摸一下嘛",
-        "唔…头发要乱啦",
-        "被摸头了，开心",
-        "诶嘿…今天也元气满满"
-    };
-
-    private static readonly string[] PokeLines =
-    {
-        "嗯？怎么啦",
-        "我在我在",
-        "诶嘿，被你发现了",
-        "别戳啦，有点痒",
-        "要陪我说说话吗"
-    };
-
-    private static readonly string[] PickLines =
-    {
-        "哇啊——",
-        "放我下来啦",
-        "要飞起来了！",
-        "嘿，轻一点嘛"
-    };
-
-    private static readonly string[] ThrowLines =
-    {
-        "哇啊啊——飞出去了！",
-        "慢、慢一点！",
-        "天旋地转……",
-        "我、我会飞？"
-    };
 
     private static readonly (string Name, float Value)[] ScalePresets =
     {
@@ -95,8 +45,25 @@ public sealed class PetForm : LayeredWindow
     private ToolStripMenuItem _modeFreeItem = null!;
     private ToolStripMenuItem _modeChaseItem = null!;
     private ToolStripMenuItem[] _scaleItems = Array.Empty<ToolStripMenuItem>();
+    private ToolStripMenuItem _skinMenu = null!;
+
+    /// <summary>「表演一下」里的爬墙 / 秋千：形象包没带这两个动作就整项藏起来。</summary>
+    private ToolStripMenuItem _climbItem = null!;
+
+    private ToolStripMenuItem _swingItem = null!;
+
+    private string _skinId = "builtin";
 
     private SpeechBubble? _bubble;
+
+    /// <summary>控制面板要的小头像，按形象 id 缓存。</summary>
+    private readonly Dictionary<string, Bitmap?> _skinThumbs = new();
+
+    /// <summary>换包之后被顶下来的旧头像，留到关程序一起释放。</summary>
+    private readonly List<Bitmap?> _retiredThumbs = new();
+
+    /// <summary>上一次给面板的形象清单指纹：包没变就不重建列表、不重读头像。</summary>
+    private string _skinChoicesKey = "";
 
     /// <summary>控制面板。非模态，同一时间只开一个：再点一次就把已经开着的那个提到前面。</summary>
     private SettingsForm? _panel;
@@ -144,6 +111,9 @@ public sealed class PetForm : LayeredWindow
         _settings = PetSettings.Load();
         _settings.Scale = Math.Clamp(_settings.Scale, 0.5f, 2f);
         _rig.Enabled = _settings.LookAtMouse;
+
+        // 先认形象、再单词条/托盘/窗口：后面几样都要用形象里的尺寸
+        LoadSkinOnStartup();
 
         Text = "桌宠";
         Name = "PetForm";
@@ -205,6 +175,12 @@ public sealed class PetForm : LayeredWindow
         _frameTimer.Start();
         RenderFrame();
         Say("我来啦～右键有菜单，按住我可以拎走");
+
+        // 包里坏了几个，等界面出来再说一声，不挡启动
+        if (IsHandleCreated)
+        {
+            BeginInvoke(new Action(ReportBrokenPacks));
+        }
     }
 
     protected override void OnVisibleChanged(EventArgs e)
@@ -467,7 +443,7 @@ public sealed class PetForm : LayeredWindow
         _dragging = false;
         _pressStart = Cursor.Position;
         _dragOffset = new Point(Cursor.Position.X - Left, Cursor.Position.Y - Top);
-        _pressOnHead = e.Y < Height * PetRenderer.CenterRatio;
+        _pressOnHead = e.Y < Height * PetRenderer.BodySplitRatio;
         _brain.ResetIdle();
     }
 
@@ -490,7 +466,7 @@ public sealed class PetForm : LayeredWindow
             _brain.BeginDrag();
             if (_random.NextDouble() < 0.6)
             {
-                Say(PickRandom(PickLines));
+                Say(PickLineRandom());
             }
         }
     }
@@ -515,7 +491,7 @@ public sealed class PetForm : LayeredWindow
             _brain.EndDrag(vx, vy);
             if (MathF.Abs(vx) + MathF.Abs(vy) > 420f && _random.NextDouble() < 0.7)
             {
-                Say(PickRandom(ThrowLines));
+                Say(ThrowLineRandom());
             }
 
             return;
@@ -566,23 +542,45 @@ public sealed class PetForm : LayeredWindow
             return;
         }
 
+        // 空白台词不弹气泡：某一类台词被全关掉时不该出现一个空框
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
         _bubble ??= new SpeechBubble();
+
+        // 气泡的样子跟着当前形象走（字体/颜色/圆角/弹出方式/停留多久），包里没写就是原来那套白卡片
+        _bubble.ApplyStyle(SkinCatalog.Current.Bubble);
         _bubble.ShowText(text, BubbleScale, BubbleAnchor);
     }
 
+    /// <summary>
+    /// 当前形象实际会说的台词：用户在界面上改过的 → 包自带的 → 程序默认，逐类回落。
+    /// </summary>
+    private SkinLines CurrentLines => LineLibrary.Effective(SkinCatalog.Current, _settings);
+
     private void SayRandom(bool force = false)
     {
-        Say(PickRandom(IdleLines), force);
+        // 一类台词被用户全关掉时，就干脆不说，而不是硬塞一句
+        if (PickRandom(LineLibrary.Speakable(CurrentLines.Idle)) is { Length: > 0 } line)
+        {
+            Say(line, force);
+        }
     }
 
-    private string PickRandom(string[] lines)
+    private string PickRandom(List<string> lines)
     {
-        return lines[_random.Next(lines.Length)];
+        return lines.Count == 0 ? string.Empty : lines[_random.Next(lines.Count)];
     }
 
-    private string PatRandom() => PickRandom(PatLines);
+    private string PatRandom() => PickRandom(LineLibrary.Speakable(CurrentLines.Pat));
 
-    private string PokeRandom() => PickRandom(PokeLines);
+    private string PokeRandom() => PickRandom(LineLibrary.Speakable(CurrentLines.Poke));
+
+    private string PickLineRandom() => PickRandom(LineLibrary.Speakable(CurrentLines.Pick));
+
+    private string ThrowLineRandom() => PickRandom(LineLibrary.Speakable(CurrentLines.Throw));
 
     private void FollowBubble()
     {
@@ -682,6 +680,289 @@ public sealed class PetForm : LayeredWindow
 
     internal PetBrain Brain => _brain;
 
+    // ─────────────────────────── 形象 ───────────────────────────
+
+    /// <summary>没选过形象时优先用的自带包（不在就退回内置，两套图一样，看不出区别）。</summary>
+    private const string DefaultPackId = "银瞳";
+
+    /// <summary>启动时按设置里的形象读一遍；读不出来就退回内置，绝不能因为包坏了起不来。</summary>
+    private void LoadSkinOnStartup()
+    {
+        string? want = _settings.Skin;
+        if (string.IsNullOrWhiteSpace(want))
+        {
+            // 第一次跑、或者还没选过：packs 里有自带的默认包就用它
+            List<PackEntry> packs = SkinCatalog.Discover();
+            PackEntry? preset = packs.FirstOrDefault(p =>
+                p.Usable && string.Equals(p.Id, DefaultPackId, StringComparison.OrdinalIgnoreCase));
+            want = preset?.Id;
+        }
+
+        SkinDefinition skin = SkinCatalog.Resolve(want);
+        if (TryApplySkin(skin))
+        {
+            _skinId = skin.Id;
+
+            // 设置里记着某个包，但它已经被删了 / 名字改了：内存里改回内置，等下次换形象再落盘
+            // （启动阶段不主动写设置文件，免得把窗口坐标这些还没就位的值写回去）
+            if (skin.IsBuiltIn && !string.IsNullOrWhiteSpace(_settings.Skin))
+            {
+                _settings.Skin = null;
+            }
+
+            return;
+        }
+
+        _skinId = "builtin";
+        _settings.Skin = null;
+        TryApplySkin(SkinCatalog.BuiltIn());
+    }
+
+    /// <summary>
+    /// 换形象：先体检、再把一整套图读进来，**都成功了才替换**。
+    /// 读不进来就弹一句中文，原来那套图和参数一点没动 —— 不会白一下、也不会卡在半个形象上。
+    /// </summary>
+    private bool TryApplySkin(SkinDefinition skin)
+    {
+        string? problem = null;
+
+        // 外部包先体检：少几张、放错文件夹、尺寸不对，都说清楚再拒绝，别等画出来才发现是歪的
+        if (!skin.IsBuiltIn && skin.Directory != null)
+        {
+            List<string> problems = PackValidator.Check(skin);
+            if (problems.Count > 0)
+            {
+                string detail = string.Join("\n", problems.Take(4).Select(p => "· " + p));
+                if (problems.Count > 4)
+                {
+                    detail += "\n…另外还有 " + (problems.Count - 4) + " 处";
+                }
+
+                problem = detail;
+            }
+        }
+
+        SpriteAssets? fresh = null;
+        if (problem == null)
+        {
+            try
+            {
+                fresh = SpriteAssets.Load(skin);
+            }
+            catch (Exception ex)
+            {
+                problem = ex.Message;
+            }
+        }
+
+        if (fresh == null)
+        {
+            MessageBox.Show(
+                "这个形象包用不了：\n\n" + problem + "\n\n先继续用原来的形象。",
+                "桌宠",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            return false;
+        }
+
+        // 到这儿图已经全部读进内存了，替换只是换个指针，屏幕上不会出现半张图
+        SkinCatalog.SetCurrent(skin);
+        SpriteAssets.Adopt(fresh);
+
+        // 新形象会哪些动作，立刻同步给大脑和界面：不会爬到一半发现没有爬墙帧
+        SyncCapabilities();
+        return true;
+    }
+
+    /// <summary>
+    /// 把"这个形象会不会爬墙 / 荡秋千"告诉大脑和菜单。
+    /// 判断依据是真正读进来的帧数，不是 skin.json 里写了什么 —— 写了图没带等于不会。
+    /// </summary>
+    private void SyncCapabilities()
+    {
+        SpriteAssets art = SpriteAssets.Instance;
+        _brain.CanClimb = art.HasAction("climb");
+        _brain.CanSwing = art.HasAction("sit");
+
+        // 正挂在墙上的时候换形象、新形象又不会爬：直接松手落下，别用不存在的帧继续挂在墙上
+        if (!_brain.CanClimb && _brain.State == PetState.Climb)
+        {
+            _brain.DropFromWall();
+        }
+
+        UpdateMenuChecks();
+    }
+
+    /// <summary>换一个形象（右键菜单和控制面板都走这里）。</summary>
+    internal void UseSkin(string id) => SwitchSkin(id, remember: true);
+
+    /// <summary>
+    /// 真正干活的换形象。<paramref name="remember"/> = false 时不写设置文件，
+    /// 给"来回换 N 次测内存"那种压力测试用，免得把用户选的形象改掉。
+    /// </summary>
+    internal bool SwitchSkin(string id, bool remember)
+    {
+        if (string.Equals(id, _skinId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        SkinDefinition skin = SkinCatalog.Resolve(id);
+        if (!TryApplySkin(skin))
+        {
+            return false;
+        }
+
+        _skinId = skin.Id;
+        if (remember)
+        {
+            _settings.Skin = skin.IsBuiltIn ? null : skin.Id;
+            // 走 SaveSettings：顺便把当前位置记上，别用内存里那份旧的坐标把桌宠挪回原位
+            SaveSettings();
+        }
+
+        // 换形象了：托盘头像跟着换
+
+        RefreshTrayIcon();
+        if (IsHandleCreated)
+        {
+            RenderFrame();
+        }
+
+        if (remember)
+        {
+            Say("换好啦，我现在是「" + skin.Name + "」", force: true);
+        }
+
+        return true;
+    }
+
+    /// <summary>现在用的是哪个形象（外部包的 id，内置是 "builtin"）。</summary>
+    internal string SkinId => _skinId;
+
+    /// <summary>
+    /// 控制面板要的形象清单：内置 + packs 里所有能用的包（坏包不进清单）。
+    /// 小头像按 id 缓存，包没变就不会反复读图；换掉的那几个旧头像留到关程序再释放，
+    /// 免得面板正拿着它画的时候被销毁。
+    /// </summary>
+    internal List<SkinChoice> SkinChoices()
+    {
+        List<PackEntry> packs = SkinCatalog.Discover().Where(p => p.Usable).ToList();
+        string key = string.Join("|", packs.Select(p => p.Id + "@" + p.SourcePath + "#" + p.Skin!.Version + "#" + p.Name));
+
+        if (key != _skinChoicesKey)
+        {
+            foreach (Bitmap? old in _skinThumbs.Values)
+            {
+                _retiredThumbs.Add(old);
+            }
+
+            _skinThumbs.Clear();
+            _skinChoicesKey = key;
+        }
+
+        var list = new List<SkinChoice>
+        {
+            new("builtin", "内置形象", AppInfo.Version, "跟着程序走", ThumbFor("builtin", null))
+        };
+
+        foreach (PackEntry entry in packs)
+        {
+            list.Add(new SkinChoice(
+                entry.Id,
+                entry.Name,
+                entry.Skin!.Version,
+                entry.IsZip ? "zip 包" : "文件夹包",
+                ThumbFor(entry.Id, entry.Skin)));
+        }
+
+        return list;
+    }
+
+    private Bitmap? ThumbFor(string id, SkinDefinition? skin)
+    {
+        if (_skinThumbs.TryGetValue(id, out Bitmap? cached))
+        {
+            return cached;
+        }
+
+        Bitmap? thumb = SpriteAssets.Thumbnail(skin ?? SkinCatalog.BuiltIn(), (int)(44 * Ui.S(this)));
+        _skinThumbs[id] = thumb;
+        return thumb;
+    }
+
+    /// <summary>右键菜单里的「形象」：每次打开都重新扫一遍 packs（含 zip），刚丢进去的包不用重启。</summary>
+    private void FillSkinMenu()
+    {
+        while (_skinMenu.DropDownItems.Count > 0)
+        {
+            ToolStripItem old = _skinMenu.DropDownItems[0];
+            _skinMenu.DropDownItems.RemoveAt(0);
+            old.Dispose();
+        }
+
+        var builtIn = new ToolStripMenuItem("内置形象（跟着 exe 走）")
+        {
+            Checked = _skinId == "builtin"
+        };
+        builtIn.Click += (_, _) => UseSkin("builtin");
+        _skinMenu.DropDownItems.Add(builtIn);
+
+        // 只列真正能用的包：包里没有的、坏了的，菜单里一个都不出现（坏了会在启动时单独提醒一次）
+        // force：刚丢进 packs 的包要立刻出现在菜单里，不能等缓存过期
+        List<PackEntry> packs = SkinCatalog.Discover(force: true).Where(p => p.Usable).ToList();
+        if (packs.Count == 0)
+        {
+            _skinMenu.DropDownItems.Add(new ToolStripSeparator());
+            _skinMenu.DropDownItems.Add(new ToolStripMenuItem("（把形象包文件夹或 zip 丢进 exe 旁边的 packs）") { Enabled = false });
+            return;
+        }
+
+        _skinMenu.DropDownItems.Add(new ToolStripSeparator());
+        foreach (PackEntry entry in packs)
+        {
+            string id = entry.Id;
+            var item = new ToolStripMenuItem(entry.DisplayName)
+            {
+                Checked = string.Equals(id, _skinId, StringComparison.OrdinalIgnoreCase),
+                ToolTipText = entry.SourcePath
+            };
+            item.Click += (_, _) => UseSkin(id);
+            _skinMenu.DropDownItems.Add(item);
+        }
+    }
+
+    /// <summary>
+    /// 启动时报一次"packs 里有包用不了"。只报一次，弹在桌宠出来之后，不挡启动。
+    /// </summary>
+    private void ReportBrokenPacks()
+    {
+        List<PackEntry> broken = SkinCatalog.Discover()
+            .Where(p => !p.Usable && !string.IsNullOrWhiteSpace(p.Error))
+            .ToList();
+        if (broken.Count == 0)
+        {
+            return;
+        }
+
+        var text = new System.Text.StringBuilder();
+        text.AppendLine("packs 里有 " + broken.Count + " 个形象包用不了，先继续用原来的形象：");
+        foreach (PackEntry entry in broken.Take(3))
+        {
+            text.AppendLine();
+            text.AppendLine("· " + entry.DisplayName);
+            text.AppendLine("  " + entry.Error);
+        }
+
+        if (broken.Count > 3)
+        {
+            text.AppendLine();
+            text.AppendLine("…另外还有 " + (broken.Count - 3) + " 个");
+        }
+
+        MessageBox.Show(text.ToString(), "桌宠", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
     internal (string Name, float Value)[] ScaleOptions => ScalePresets;
 
     internal void SetScale(float value) => ApplyScalePreset(value);
@@ -750,12 +1031,69 @@ public sealed class PetForm : LayeredWindow
 
     internal void ClimbNow()
     {
+        if (!_brain.CanClimb)
+        {
+            return;
+        }
+
         int side = _brain.FootScreenX > _brain.ScreenArea.Left + _brain.ScreenArea.Width * 0.5f ? 1 : -1;
         // 先走过去，不许"传送"到屏幕边上
         _brain.StartClimbTo(side, _brain.ScreenArea.Top + _brain.CharacterHeight * 0.10f);
     }
 
-    internal void SwingNow() => _brain.BeginSwing(6f);
+    internal void SwingNow()
+    {
+        if (_brain.CanSwing)
+        {
+            _brain.BeginSwing(6f);
+        }
+    }
+
+    /// <summary>
+    /// 「表演一下」这一组动作的清单：key + 显示文字。形象包没带爬墙 / 秋千，这里就不给这两项，
+    /// 右键菜单和控制面板共用这一份，才不会出现"菜单里没了、面板里还能点"的情况。
+    /// </summary>
+    internal List<(string Key, string Text)> PerformanceActions()
+    {
+        var list = new List<(string, string)>();
+        if (_brain.CanClimb)
+        {
+            list.Add(("climb", "去爬屏幕边框"));
+        }
+
+        if (_brain.CanSwing)
+        {
+            list.Add(("swing", "去顶边荡秋千"));
+        }
+
+        list.Add(("throw", "把它甩一下"));
+        list.Add(("ground", "回到任务栏"));
+        list.Add(("say", "说句话"));
+        return list;
+    }
+
+    /// <summary>按 key 跑一个「表演一下」的动作（面板按钮统一走这里）。</summary>
+    internal void RunAction(string key)
+    {
+        switch (key)
+        {
+            case "climb":
+                ClimbNow();
+                break;
+            case "swing":
+                SwingNow();
+                break;
+            case "throw":
+                ThrowNow();
+                break;
+            case "ground":
+                ReturnToGround();
+                break;
+            case "say":
+                SayRandomLine();
+                break;
+        }
+    }
 
     internal void ThrowNow()
     {
@@ -769,6 +1107,59 @@ public sealed class PetForm : LayeredWindow
 
     /// <summary>开发用：让桌宠按指定文案说一句（--say 验证气泡位置时用）。</summary>
     internal void SayLine(string text) => Say(text, force: true);
+
+    // ─────────────────────────── 台词 ───────────────────────────
+
+    /// <summary>当前形象现在实际会说的台词（已经按"用户改过 → 包里 → 默认"合过，编辑器拿这份当底稿）。</summary>
+    internal SkinLines LinesForEditing() => CurrentLines.Clone();
+
+    /// <summary>当前形象的名字，台词编辑器标题上用。</summary>
+    internal string CurrentSkinName => SkinCatalog.Current.Name;
+
+    /// <summary>
+    /// 改完台词存下来：写进设置文件里"这个形象"的那一格，立刻生效（下一次说话就按新的），
+    /// 重启后还在。不写回形象包的 skin.json —— 那是用户的文件，程序不该偷偷改它。
+    /// </summary>
+    internal void ApplyLines(SkinLines lines)
+    {
+        _settings.Lines ??= new Dictionary<string, SkinLines>();
+        _settings.Lines[_skinId] = lines.Clone();
+        SaveSettings();
+    }
+
+    /// <summary>一键恢复默认：把用户改过的那份丢掉，回到"包里的 → 程序默认"。</summary>
+    internal void ResetLines()
+    {
+        if (_settings.Lines?.Remove(_skinId) == true)
+        {
+            SaveSettings();
+        }
+    }
+
+    /// <summary>导出台词成一个 json 文件（方便备份、发给别人、或者直接塞进形象包里）。</summary>
+    internal void ExportLines(string path)
+    {
+        // 中文原样写出去，不转成 \uXXXX：导出的文件是给人看、给人改的
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(
+            CurrentLines,
+            new System.Text.Json.JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+            }));
+    }
+
+    /// <summary>导入台词文件；格式不对就原样抛给调用方去提示，不会半路改掉现在的台词。</summary>
+    internal SkinLines ImportLines(string path)
+    {
+        SkinLines? loaded = System.Text.Json.JsonSerializer.Deserialize<SkinLines>(File.ReadAllText(path));
+        if (loaded == null || loaded.IsEmpty)
+        {
+            throw new InvalidDataException("这个文件里没有能用的台词。");
+        }
+
+        return loaded;
+    }
 
     internal void ExitApp() => Quit();
 
@@ -795,6 +1186,93 @@ public sealed class PetForm : LayeredWindow
         _panel.Show();
     }
 
+    /// <summary>
+    /// 开发用：把真正的右键菜单弹出来、停住一会儿再截整屏存成 PNG（--skin-menu）。
+    /// 只为了核对菜单里到底列了哪些形象、哪一项带勾，正常使用不会走到这里。
+    /// </summary>
+    internal void ShowMenuPreview(string shotPath, int holdMs)
+    {
+        Rectangle screen = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1280, 720);
+        UpdateMenuChecks();
+
+        // 菜单是弹出窗口，进程不在前台时可能根本不显示（自检脚本里会时有时无），先把自己顶到前台
+        if (!Visible)
+        {
+            Show();
+        }
+
+        Activate();
+        _menu.Show(new Point(Math.Max(20, screen.Right - 560), Math.Max(20, screen.Bottom - 700)));
+
+        // 顺带把「形象」子菜单展开，截图里就能一眼看到列了哪些形象、当前是哪一个
+        FillSkinMenu();
+        _skinMenu?.ShowDropDown();
+
+        // 「表演一下」也展开一次：只有真正弹开过，ToolStripItem.Visible 才读得出真值
+        // （没展开时所有子项一律报 false，看不出是被藏了还是没显示）
+        foreach (ToolStripItem top in _menu.Items)
+        {
+            if (top is ToolStripMenuItem { Text: "表演一下" } actions)
+            {
+                actions.ShowDropDown();
+            }
+        }
+
+        // 截图会受"窗口有没有抢到前台"影响，时有时无；再落一份同样的清单文本，内容一定能核对
+        try
+        {
+            var lines = new List<string> { "形象菜单：" };
+            if (_skinMenu != null)
+            {
+                foreach (ToolStripItem item in _skinMenu.DropDownItems)
+                {
+                    bool on = item is ToolStripMenuItem mi && mi.Checked;
+                    lines.Add((on ? "  [x] " : "  [ ] ") + item.Text);
+                }
+            }
+
+            lines.Add("当前：" + (_skinId ?? "builtin"));
+
+            // 「表演一下」里到底摆着哪几项：形象包没带爬墙/秋千时这两项应该是看不见的。
+            // 菜单没真正弹开时 ToolStripItem.Visible 读回来的值不可靠，
+            // 所以这里如实报"这个形象会不会"以及菜单项被设成了什么。
+            lines.Add("动作能力：爬墙=" + (_brain.CanClimb ? "有" : "没有") +
+                      "，秋千=" + (_brain.CanSwing ? "有" : "没有"));
+            foreach (ToolStripItem top in _menu.Items)
+            {
+                if (top is ToolStripMenuItem { Text: "表演一下" } actions)
+                {
+                    lines.Add("表演一下：");
+                    foreach (ToolStripItem item in actions.DropDownItems)
+                    {
+                        lines.Add("  " + item.Text + "（菜单项可见=" + item.Visible + "）");
+                    }
+                }
+            }
+            File.WriteAllLines(Path.ChangeExtension(shotPath, ".txt"), lines);
+        }
+        catch
+        {
+            // 自检产物写不出来不影响程序本身
+        }
+
+        long end = Environment.TickCount64 + Math.Max(300, holdMs);
+        while (Environment.TickCount64 < end)
+        {
+            Application.DoEvents();
+            Thread.Sleep(30);
+        }
+
+        using var bmp = new Bitmap(screen.Width, screen.Height);
+        using (Graphics g = Graphics.FromImage(bmp))
+        {
+            g.CopyFromScreen(0, 0, 0, 0, bmp.Size);
+        }
+
+        bmp.Save(shotPath, ImageFormat.Png);
+        _menu.Close();
+    }
+
     // ─────────────────────────── 菜单 ───────────────────────────
 
     private static ToolStripMenuItem CreateItem(string text, Action action)
@@ -809,6 +1287,7 @@ public sealed class PetForm : LayeredWindow
         _menu = new ContextMenuStrip
         {
             ShowImageMargin = false,
+            ShowItemToolTips = true,
             Font = new Font("Microsoft YaHei UI", 9f)
         };
         _menu.Opening += (_, _) => UpdateMenuChecks();
@@ -835,11 +1314,15 @@ public sealed class PetForm : LayeredWindow
         _sleepItem = CreateItem("让它睡觉", ToggleSleep);
         _menu.Items.Add(_sleepItem);
 
-        // 爬墙和荡秋千平时是随机触发的，这两个菜单项是"立刻来一次"，方便看效果
+        // 爬墙和荡秋千平时是随机触发的，这两个菜单项是"立刻来一次"，方便看效果。
+        // 形象包没带这两个动作时整项藏起来（见 UpdateMenuChecks），不然点了它只会站着不动。
         var actionMenu = new ToolStripMenuItem("表演一下");
-        actionMenu.DropDownItems.Add(CreateItem("去爬屏幕边框", ClimbNow));
-        actionMenu.DropDownItems.Add(CreateItem("去顶边荡秋千", SwingNow));
+        _climbItem = CreateItem("去爬屏幕边框", ClimbNow);
+        _swingItem = CreateItem("去顶边荡秋千", SwingNow);
+        actionMenu.DropDownItems.Add(_climbItem);
+        actionMenu.DropDownItems.Add(_swingItem);
         actionMenu.DropDownItems.Add(CreateItem("把它甩一下", ThrowNow));
+        actionMenu.DropDownOpening += (_, _) => UpdateMenuChecks();
         _menu.Items.Add(actionMenu);
 
         var scaleMenu = new ToolStripMenuItem("大小");
@@ -854,6 +1337,11 @@ public sealed class PetForm : LayeredWindow
         }
 
         _menu.Items.Add(scaleMenu);
+
+        _skinMenu = new ToolStripMenuItem("形象");
+        _skinMenu.DropDownOpening += (_, _) => FillSkinMenu();
+        _menu.Items.Add(_skinMenu);
+
         _menu.Items.Add(new ToolStripSeparator());
 
         _bubbleItem = CreateItem("说话气泡", () => SetBubbles(!_settings.ShowBubbles));
@@ -946,6 +1434,17 @@ public sealed class PetForm : LayeredWindow
         {
             _scaleItems[i].Checked = Math.Abs(ScalePresets[i].Value - _settings.Scale) < 0.01f;
         }
+
+        // 形象包没带爬墙 / 秋千：菜单里直接不出现这两项（不是变灰，是看不见）
+        if (_climbItem != null)
+        {
+            _climbItem.Visible = _brain.CanClimb;
+        }
+
+        if (_swingItem != null)
+        {
+            _swingItem.Visible = _brain.CanSwing;
+        }
     }
 
     // ─────────────────────────── 动作 ───────────────────────────
@@ -974,7 +1473,9 @@ public sealed class PetForm : LayeredWindow
             "   待在任务栏 / 到处走走 / 跟着鼠标走\n" +
             "· 右键还有大小、睡觉、气泡、置顶、鼠标穿透、开机自启\n" +
             "· 命令行运行 DeskPet.exe --version 会直接打印版本号\n\n" +
-            "立绘：assets\\oc4\\ 下的四视图；台词：PetForm.cs 的 IdleLines 等数组。",
+            "形象：右键「形象」可以换；把形象包文件夹或者 zip 丢进 exe 旁边的 packs 文件夹，菜单里就会有。\n" +
+            "行为：爬墙、荡秋千、待机、摸头这些动作由形象包自己带；包里没带的，菜单里就不出现。\n" +
+            "台词和气泡：控制面板「台词」里可以改、试说、导出导入、一键恢复默认，气泡的字体颜色也跟着包走。",
             "关于桌宠",
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
@@ -1011,6 +1512,21 @@ public sealed class PetForm : LayeredWindow
             ContextMenuStrip = _menu
         };
         _tray.DoubleClick += (_, _) => ToggleVisible();
+    }
+
+    /// <summary>换形象后托盘上那个小头像也得跟着换。</summary>
+    private void RefreshTrayIcon()
+    {
+        if (_tray == null)
+        {
+            return;
+        }
+
+        Icon icon = CreateTrayIcon();
+        Icon? old = _trayIcon;
+        _tray.Icon = icon;
+        _trayIcon = icon;
+        old?.Dispose();
     }
 
     private static Icon CreateTrayIcon()
@@ -1100,6 +1616,20 @@ public sealed class PetForm : LayeredWindow
         {
             _panel.Close();
         }
+
+        // 形象列表里的小头像（含被换下来的旧的）
+        foreach (Bitmap? thumb in _skinThumbs.Values)
+        {
+            thumb?.Dispose();
+        }
+
+        _skinThumbs.Clear();
+        foreach (Bitmap? retired in _retiredThumbs)
+        {
+            retired?.Dispose();
+        }
+
+        _retiredThumbs.Clear();
 
         base.OnFormClosing(e);
     }

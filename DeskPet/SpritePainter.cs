@@ -16,11 +16,10 @@ internal static class SpritePainter
     private static readonly Font ZzzFont = new("Segoe UI", 70f, FontStyle.Bold, GraphicsUnit.Pixel);
     private static readonly Font HeartFont = new("Segoe UI Symbol", 58f, FontStyle.Regular, GraphicsUnit.Pixel);
 
-    /// <summary>眼珠横向能挪多少（素材像素）。虹膜半径约 14 像素、瞳孔 6 像素，挪到 13 就贴着眼白了。</summary>
-    private const float EyeShiftX = 12f;
+    /// <summary>眼珠横向 / 纵向能挪多少，按形象包里写的来（默认 12 / 7 素材像素）。</summary>
+    private static float EyeShiftX => SkinCatalog.Current.EyeShiftX;
 
-    /// <summary>眼珠纵向能挪多少。上下眼睑之间比左右窄，给 7 就到头了。</summary>
-    private const float EyeShiftY = 7f;
+    private static float EyeShiftY => SkinCatalog.Current.EyeShiftY;
 
     /// <summary>
     /// 脚底的淡淡接触阴影（逻辑像素坐标，原点在脚底中心）。
@@ -115,45 +114,44 @@ internal static class SpritePainter
 
         if (frontWeight > 0.004f)
         {
-            DrawFrames(g, pet, rig, art.WalkFrontFrames, frontWeight, 1.0f, mirrorByFacing: false);
+            DrawFrames(g, pet, rig, art.WalkFrontFrames, frontWeight, Cycle(art, "walk_front"), Mirror(art, "walk_front"));
         }
 
         if (backWeight > 0.004f)
         {
-            DrawFrames(g, pet, rig, art.WalkBackFrames, backWeight, 1.25f, mirrorByFacing: false);
+            DrawFrames(g, pet, rig, art.WalkBackFrames, backWeight, Cycle(art, "walk_back"), Mirror(art, "walk_back"));
         }
 
-        // 这一层和下一层的循环长度来自抽帧时的自相似搜索（见素材\待机与拖动\make_anim.py）
+        // 循环长度、帧数都写在形象包的 skin.json 里，画师不再自己写死
         if (idleWeight > 0.004f)
         {
-            DrawFrames(g, pet, rig, art.IdleFrames, idleWeight, 1.583f, mirrorByFacing: false,
+            DrawFrames(g, pet, rig, art.IdleFrames, idleWeight, Cycle(art, "idle"), Mirror(art, "idle"),
             eyeBase: art.IdleEyeBase, eyeDots: art.IdleEyeDots);
         }
 
         if (liftWeight > 0.004f)
         {
-            DrawFrames(g, pet, rig, art.LiftFrames, liftWeight, 1.625f, mirrorByFacing: false);
+            DrawFrames(g, pet, rig, art.LiftFrames, liftWeight, Cycle(art, "lift"), Mirror(art, "lift"));
         }
 
-        // 摸头帧：1.63 秒一轮，长度是抽帧时用自相似搜出来的（见 素材\摸头\make_pat.py）。
-        // 放在待机帧上面：它一出现就把下面所有层都压掉（见 occupied）。
+        // 摸头帧：整层接管，它一出现就把下面所有层都压掉（见 occupied）。
         // 注意没有眼层 —— 这套素材眼睛本来就是闭着的，眼珠贴片盖上去会在闭着的眼睛上
         // 再画一个瞳孔，看着像"闭眼还睁着一只"。
         if (patWeight > 0.004f)
         {
-            DrawFrames(g, pet, rig, art.PatFrames, patWeight, 1.63f, mirrorByFacing: false);
+            DrawFrames(g, pet, rig, art.PatFrames, patWeight, Cycle(art, "pat"), Mirror(art, "pat"));
         }
 
-        // 坐秋千帧：0.583 秒一轮，长度同样是抽帧时用自相似搜出来的。
+        // 坐秋千帧：素材自带木板和吊绳，整段直接用。
         if (sitWeight > 0.004f)
         {
-            DrawFrames(g, pet, rig, art.SitFrames, sitWeight, 1.05f, mirrorByFacing: false);
+            DrawFrames(g, pet, rig, art.SitFrames, sitWeight, Cycle(art, "sit"), Mirror(art, "sit"));
         }
 
-        // 爬墙帧素材朝左（面朝左墙举手），爬右边框时靠 Facing 镜像。一轮 1.29 秒，是抽帧时自动找出来的循环长度。
+        // 爬墙帧素材朝左（面朝左墙举手），爬右边框时靠 Facing 镜像
         if (climbWeight > 0.004f)
         {
-            DrawFrames(g, pet, rig, art.ClimbFrames, climbWeight, 1.292f, mirrorByFacing: true);
+            DrawFrames(g, pet, rig, art.ClimbFrames, climbWeight, Cycle(art, "climb"), Mirror(art, "climb"));
         }
 
         DrawMood(g, pet);
@@ -239,6 +237,18 @@ internal static class SpritePainter
         }
     }
 
+    /// <summary>这套帧一轮多少秒（来自形象包，缺省用内置形象的数）。</summary>
+    private static float Cycle(SpriteAssets art, string kind)
+    {
+        return art.Skin.FrameSet(kind)?.CycleSeconds ?? 1f;
+    }
+
+    /// <summary>这套帧朝右时要不要镜像（素材朝左的才需要）。</summary>
+    private static bool Mirror(SpriteAssets art, string kind)
+    {
+        return art.Skin.FrameSet(kind)?.MirrorByFacing ?? false;
+    }
+
     /// <summary>0~1 的平滑过渡，让交叉淡化的速度两头慢中间快。</summary>
     private static float Smooth(float x)
     {
@@ -247,22 +257,21 @@ internal static class SpritePainter
     }
 
     /// <summary>
-    /// 侧身走路：按时间轮 12 帧序列。帧里已经画好了迈步、抬脚和身体起伏，
+    /// 侧身走路：按时间轮序列帧。帧里已经画好了迈步、抬脚和身体起伏，
     /// 这里只负责对齐锚点、按朝向镜像、按 weight 定透明度。素材朝左，向右走时绕脚底中线翻转。
     /// </summary>
     private static void DrawWalk(Graphics g, PetBrain pet, PetRig? rig, SpriteAssets art, float weight)
     {
         Bitmap[] frames = art.WalkFrames;
 
-        // 素材取自 24fps 的行走视频，一轮（左右各一步）约 1.04 秒，12 帧摊进去每帧 0.087 秒。
-        // 被甩出去时按 0.55 倍速播——1.04 秒一轮挂在空中看就是慢动作，蹬快一点才像在挣扎。
-        const float frameSeconds = 0.087f;
-        float cycle = frames.Length * frameSeconds * (pet.IsThrown ? 0.55f : 1f);
-        DrawFrames(g, pet, rig, frames, weight, cycle, mirrorByFacing: true);
+        // 一轮多少秒来自形象包；被甩出去时按 0.55 倍速播——
+        // 原来那种速度挂在空中看就是慢动作，蹬快一点才像在挣扎。
+        float cycle = Cycle(art, "walk") * (pet.IsThrown ? 0.55f : 1f);
+        DrawFrames(g, pet, rig, frames, weight, cycle, Mirror(art, "walk"));
     }
 
     /// <summary>
-    /// 通用序列帧播放：所有帧都是 512×768 画布、锚点 (256,752)，所以共用同一套平移。
+    /// 通用序列帧播放：所有帧共用同一套"脚底锚点"平移（锚点来自形象包）。
     /// 相位用骨架的全局时钟，反复进出状态也不会每次从第一帧重来。
     /// </summary>
     private static void DrawFrames(Graphics g, PetBrain pet, PetRig? rig, Bitmap[] frames, float weight, float cycleSeconds, bool mirrorByFacing,
@@ -277,19 +286,20 @@ internal static class SpritePainter
         float phase = clock % cycleSeconds / cycleSeconds * frames.Length;
         int index = Math.Clamp((int)phase, 0, frames.Length - 1);
 
+        SkinDefinition skin = SpriteAssets.Instance.Skin;
         GraphicsState state = g.Save();
         try
         {
-            // 从 384 立绘坐标系挪到 512 序列帧坐标系（锚点 256,752 对回 192,752）
+            // 从整图坐标系挪到序列帧坐标系（脚底锚点对齐）
             g.TranslateTransform(
-                SpriteAssets.FootX - SpriteAssets.WalkFootX,
-                SpriteAssets.FootY - SpriteAssets.WalkFootY);
+                skin.ViewFootX - skin.FrameFootX,
+                skin.ViewFootY - skin.FrameFootY);
 
-            // 序列帧素材是朝左画的（侧身步态、爬墙都是，参见素材\四视角\side.png），
+            // 序列帧素材是朝左画的（侧身步态、爬墙都是），
             // 所以朝右（Facing>=0）走时才需要绕脚底中线翻过来。
             if (mirrorByFacing && pet.Facing >= 0)
             {
-                g.TranslateTransform(SpriteAssets.WalkFootX * 2f, 0f);
+                g.TranslateTransform(skin.FrameFootX * 2f, 0f);
                 g.ScaleTransform(-1f, 1f);
             }
 
@@ -368,8 +378,8 @@ internal static class SpritePainter
         {
             if (mirror)
             {
-                // 绕脚底中线（x = FootX）水平翻转
-                g.TranslateTransform(SpriteAssets.FootX * 2f, 0f);
+                // 绕脚底中线（x = 整图脚底锚点）水平翻转
+                g.TranslateTransform(SpriteAssets.Instance.Skin.ViewFootX * 2f, 0f);
                 g.ScaleTransform(-1f, 1f);
             }
 
@@ -397,16 +407,17 @@ internal static class SpritePainter
 
     private static void DrawMood(Graphics g, PetBrain pet)
     {
+        SkinDefinition skin = SpriteAssets.Instance.Skin;
         if (pet.State == PetState.Sleep)
         {
-            // 三个 z 轮流从脑袋右边飘上去
+            // 三个 z 轮流从脑袋右边飘上去（起点按形象包里的体型定）
             for (int i = 0; i < 3; i++)
             {
                 float p = (pet.StateTime * 0.42f + i / 3f) % 1f;
                 int alpha = (int)(MathF.Sin(p * MathF.PI) * 225f);
                 if (alpha <= 4) continue;
-                float x = 300f + i * 8f + p * 26f;
-                float y = 104f - p * 66f + i * 9f;
+                float x = skin.ZzzX + i * 8f + p * 26f;
+                float y = skin.ZzzY - p * 66f + i * 9f;
                 using var brush = new SolidBrush(Color.FromArgb(alpha, 70, 86, 128));
                 g.DrawString("z", ZzzFont, brush, x, y);
             }
@@ -414,14 +425,14 @@ internal static class SpritePainter
         else if (pet.State == PetState.Happy)
         {
             // 被摸头 / 被戳时从头顶冒小爱心
-            float[] heartX = { 20f, 314f, 300f };
+            float[] heartX = { skin.HeartX1, skin.HeartX2, skin.HeartX3 };
             for (int i = 0; i < 3; i++)
             {
                 float p = (pet.StateTime * 0.85f + i * 0.3f) % 1f;
                 int alpha = (int)(MathF.Sin(p * MathF.PI) * 235f);
                 if (alpha <= 4) continue;
                 float x = heartX[i] + MathF.Sin((p + i) * 6f) * 5f;
-                float y = 132f - p * 72f - i * 5f;
+                float y = skin.HeartY - p * 72f - i * 5f;
                 using var brush = new SolidBrush(Color.FromArgb(alpha, 255, 102, 140));
                 g.DrawString("♥", HeartFont, brush, x, y);
             }

@@ -28,6 +28,20 @@ public sealed class PetSettings
     /// <summary>行动模式：0 待在任务栏，1 到处走走，2 跟着鼠标走。</summary>
     public RoamMode Roam { get; set; } = RoamMode.Ground;
 
+    /// <summary>
+    /// 选中的形象包（packs 里的 id：文件夹名，或者 zip 包的 "zip:文件名"）；null / 空 = 内置形象。
+    /// 旧版设置文件里没有这一项，读出来就是 null，等于照旧用内置的，不影响别的位置和开关。
+    /// </summary>
+    public string? Skin { get; set; }
+
+    /// <summary>
+    /// 每个形象各自改过的台词：key 是形象 id（内置形象是 "builtin"），value 是那一整套台词。
+    /// 只存"用户动过的那几个形象"，没动过的形象继续用包里的、再不行用程序默认的。
+    /// 旧设置文件里没有这项，读出来是 null，等于一个字都没改过。
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, SkinLines>? Lines { get; set; }
+
     /// <summary>上次的窗口左上角；-1 表示没有记录。</summary>
     public float X { get; set; } = -1f;
 

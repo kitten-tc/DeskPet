@@ -183,6 +183,15 @@ public sealed class PetBrain
     private float _swingRadius;
 
     /// <summary>
+    /// 这个形象会不会爬墙。形象包没带爬墙帧就是 false —— 自动漫游不会往边框跑，
+    /// 右键菜单和面板里那一项也会被藏起来，免得点了以后出现"贴边走路"这种怪样子。
+    /// </summary>
+    public bool CanClimb { get; set; } = true;
+
+    /// <summary>这个形象会不会荡秋千。没带秋千（坐姿）帧就是 false，爬到顶会改成松手落下。</summary>
+    public bool CanSwing { get; set; } = true;
+
+    /// <summary>
     /// 旋转中心距脚底的距离（逻辑像素）。甩飞时是胸口（118），
     /// 荡秋千时是手抓的那个点（可能落在画布上沿之外），渲染靠它决定绕哪儿转。
     /// </summary>
@@ -695,7 +704,7 @@ public sealed class PetBrain
         }
 
         Y = _climbAimY;
-        if (_climbAimY <= ScreenArea.Top + Height * 0.16f)
+        if (_climbAimY <= ScreenArea.Top + Height * 0.16f && CanSwing)
         {
             // 爬到顶了：抓一把顶边荡起来
             BeginSwing(5.5f + (float)_rand.NextDouble() * 3f);
@@ -804,9 +813,26 @@ public sealed class PetBrain
         }
     }
 
+    /// <summary>从墙上松手掉下来（爬到半路、或者换形象后新形象不会爬时用）。</summary>
+    public void DropFromWall()
+    {
+        _climbApproachSide = 0;
+        VelocityY = 40f;
+        Airborne = true;
+        SetState(PetState.Idle, 0.9f);
+    }
+
     /// <summary>开始爬墙。targetTopY 是窗口左上角要爬到的 y，传到接近顶边就会转成荡秋千。</summary>
     public void BeginClimb(int side, float targetTopY)
     {
+        if (!CanClimb)
+        {
+            // 没带爬墙帧：站住，别贴到屏幕边上摆走路姿势
+            _climbApproachSide = 0;
+            SetState(PetState.Idle, 1.2f);
+            return;
+        }
+
         ClimbSide = side >= 0 ? 1 : -1;
         _climbAimY = Math.Clamp(
             targetTopY, ScreenArea.Top - Height * 0.05f, GroundFootY - Height * FootRatio);
@@ -823,6 +849,15 @@ public sealed class PetBrain
     /// <summary>直接在顶边荡起来，用来手动触发。</summary>
     public void BeginSwing(float seconds)
     {
+        if (!CanSwing)
+        {
+            // 没带秋千帧：就当作爬到头松手
+            VelocityY = 40f;
+            Airborne = true;
+            SetState(PetState.Idle, 0.9f);
+            return;
+        }
+
         // 抓点就是屏幕顶边：人吊在它下面沿圆弧荡，所以要一直探到屏幕上沿之外一点，
         // 手才有"扒住屏幕边"的感觉。
         _swingPivotX = X + Width * 0.5f;
@@ -867,6 +902,11 @@ public sealed class PetBrain
     /// </summary>
     public void StartClimbTo(int side, float targetTopY)
     {
+        if (!CanClimb)
+        {
+            return;
+        }
+
         if (Airborne || State is PetState.Climb or PetState.Swing or PetState.Dragged)
         {
             return;
@@ -1187,7 +1227,7 @@ public sealed class PetBrain
             // 人形角色在地上突然弹一下非常出戏，删掉，改成站住歇一会儿。
             SetState(PetState.Idle, 1.8f + (float)_rand.NextDouble() * 1.8f);
         }
-        else if (r < 0.88)
+        else if (r < 0.88 && CanClimb)
         {
             // 去爬一爬屏幕的左右边框：一半概率爬到顶顺势荡会儿秋千，一半爬到半路就撒手。
             // 这里只是下命令，它会自己先走到边上，再开始爬。

@@ -10,39 +10,53 @@ namespace DeskPet;
 /// 而且菜单是"点一下就关"，看不到它现在到底是走、是爬墙、还是卡在秋千上。
 /// 面板里状态是实时刷的，动作按钮是一键触发的。
 ///
-/// 外观全部自绘（见 SettingsUi.cs）：WinForms 原生控件的 3D 边框是 Windows 95 的审美，
-/// 一屏 CheckBox + RadioButton + 灰按钮，怎么调间距都像调试工具。
-/// 这里改成"浅灰底 + 白圆角卡片 + 分段选择器 + 滑动开关"，窗口本身也不要系统标题栏。
+/// 现在的样子：一个正常窗口（系统标题栏、能拖边缩放），左边一列分类，右边显示选中的那一页。
+/// 以前是"从上往下一块块卡片"的单条，功能一多窗口就只能越接越长、还得靠滚动条；
+/// 分类之后每页只放一页的内容，加新功能也只是多一页，不会再变成一条长条。
 ///
 /// 以后加功能怎么改：
 ///   1. 在 PetForm 里加一个 internal 方法（例如 SetBark(bool on)）；
-///   2. 在 BuildUi() 里 Card("分组名", 控件…) 开一块，控件从 ToggleList / SegList /
+///   2. 在 BuildUi() 里给某一页 Card("分组名", 控件…) 开一块，控件从 ToggleList / SegList /
 ///      ChoiceList / ButtonBar 里挑一个，回调直接调第 1 步那个方法；要回填的状态写进 Sync()。
+///   3. 真要开一整页新的：Pages 里加一项、NavList 里加一个字，两边按下标对齐。
 /// 面板本身不认识任何业务逻辑，PetForm 也不引用面板 —— 加功能只碰这两个文件。
 /// </summary>
 public sealed class SettingsForm : Form
 {
     // 逻辑像素（96 DPI 下的值）。这台机器系统缩放 125%，实际乘 1.25。
-    private const int PanelWidth = 404;
-    private const int TitleH = 44;
-    private const int PadX = 14;
-    private const int TitleBtnW = 34;
-    private const int TitleBtnH = 30;
+    private const int NavWidth = 186;
+    private const int PadX = 18;
+    private const int StatusH = 62;
+    private const int DefaultW = 900;
+    private const int DefaultH = 620;
+    private const int MinW = 720;
+    private const int MinH = 480;
 
     private readonly PetForm _pet;
     private readonly System.Windows.Forms.Timer _refresh = new() { Interval = 250 };
-    private readonly Panel _body;
-    private readonly StackPanel _root;
+    private readonly NavList _nav = new();
+    private readonly Panel _host;
+    private readonly StackPanel[] _pages;
 
     private readonly StatusHeader _status = new();
+    private readonly SkinList _skins = new();
+    private readonly InfoList _skinHint = new(string.Empty);
     private readonly SegList _scale;
     private readonly ToggleList _look;
     private readonly ChoiceList _roam;
     private readonly ToggleList _behave;
     private readonly ButtonBar _acts;
+    private readonly ButtonBar _lines;
+    private readonly InfoList _lineCount;
     private readonly ToggleList _system;
     private readonly ButtonBar _systemButtons;
     private readonly InfoList _version;
+
+    /// <summary>「表演一下」当前摆的是哪几个动作（换形象后可能少掉爬墙 / 秋千，得整组重建）。</summary>
+    private readonly List<string> _actKeys = new();
+
+    /// <summary>台词编辑窗口。非模态、同一时间只开一个。</summary>
+    private LinesForm? _linesWindow;
 
     private readonly (string Name, float Value)[] _presets;
 
@@ -52,9 +66,7 @@ public sealed class SettingsForm : Form
     /// </summary>
     private bool _quiet;
 
-    private int _hotTitle = -1;
-    private bool _moving;
-    private Point _moveFrom;
+    private int _page;
     private int _scroll;
 
     public SettingsForm(PetForm pet)
@@ -66,24 +78,27 @@ public sealed class SettingsForm : Form
         _look = new ToggleList(new[] { "始终置顶", "说话气泡" });
         _roam = new ChoiceList(new[] { "待在任务栏（安静散步）", "到处走走（整屏漫游）", "跟着鼠标走" });
         _behave = new ToggleList(new[] { "看向鼠标（转头 / 歪身）", "让它睡觉" });
-        _acts = new ButtonBar("爬屏幕边框", "荡秋千", "甩一下", "回到任务栏", "说句话");
+        _acts = new ButtonBar("去爬屏幕边框", "去顶边荡秋千", "把它甩一下", "回到任务栏", "说句话");
         _acts.Columns = 3;
+        _lines = new ButtonBar("编辑台词…", "恢复默认台词");
+        _lines.Columns = 2;
+        _lineCount = new InfoList("台词");
         _system = new ToggleList(new[] { "鼠标穿透（点不到它）", "开机自动启动" });
         _systemButtons = new ButtonBar("打开设置文件夹", "退出桌宠");
         _systemButtons.SetDanger(1);
         _version = new InfoList(string.Empty);
 
-        // 不要系统标题栏。原因不只是"好看"：系统标题栏的按钮是 Windows 自己的灰色方块，
-        // 跟自绘的圆角卡片放一起就明显是两套东西。代价是自己实现拖动和最小化，成本很低。
-        FormBorderStyle = FormBorderStyle.None;
+        // 用系统标题栏：面板以后是要经常开着的普通窗口，最小化 / 最大化 / 拖边缩放
+        // 这些系统本来就给好了，自己再画一套反而少东西。
+        FormBorderStyle = FormBorderStyle.Sizable;
         BackColor = Ui.Page;
         Text = "桌宠 · 控制面板";
         Font = new Font("Microsoft YaHei UI", 9f);
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterScreen;
         ShowIcon = false;
-        MaximizeBox = false;
-        MinimizeBox = false;
+        MaximizeBox = true;
+        MinimizeBox = true;
         KeyPreview = true;
         // 桌宠自己是 TopMost，面板不置顶就会被它盖住 —— 调大小时看不见人物就很别扭
         TopMost = true;
@@ -91,33 +106,31 @@ public sealed class SettingsForm : Form
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
             | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
 
-        _body = new Panel { BackColor = Ui.Page };
-        Controls.Add(_body);
+        float s0 = Math.Max(1f, DeviceDpi / 96f);
+        ClientSize = new Size((int)Math.Round(DefaultW * s0), (int)Math.Round(DefaultH * s0));
+        MinimumSize = new Size((int)Math.Round(MinW * s0), (int)Math.Round(MinH * s0));
 
-        _root = new StackPanel { Gap = 10, PadTop = 12, PadBottom = 12, BackColor = Ui.Page };
-        _body.Controls.Add(_root);
+        _pages = new[] { BuildSkinPage(), BuildLookPage(), BuildBehavePage(), BuildLinesPage(), BuildSystemPage() };
 
-        BuildUi();
+        _host = new Panel { BackColor = Ui.Page };
+        Controls.Add(_host);
+        Controls.Add(_status);
+        Controls.Add(_nav);
+
+        foreach (StackPanel page in _pages)
+        {
+            page.Visible = false;
+            _host.Controls.Add(page);
+        }
+
+        _nav.SetItems("形象", "外观", "行为", "台词", "系统");
+        _nav.Selected += SelectPage;
+        _pages[0].Visible = true;
+
         Wire();
 
         _refresh.Tick += (_, _) => Sync();
         _refresh.Start();
-    }
-
-    protected override void OnHandleCreated(EventArgs e)
-    {
-        base.OnHandleCreated(e);
-        // 无边框窗口默认是直角。Win11 上让 DWM 按系统规范裁圆角；
-        // Win10 上这个属性不认识，调用失败也不会有什么副作用。
-        try
-        {
-            int round = 2; // DWMWCP_ROUND
-            NativeMethods.DwmSetWindowAttribute(Handle, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, ref round, sizeof(int));
-        }
-        catch
-        {
-            // 老系统 / 远程桌面里没有这个接口，直角也能用
-        }
     }
 
     protected override void OnLoad(EventArgs e)
@@ -130,6 +143,14 @@ public sealed class SettingsForm : Form
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         base.OnDpiChanged(e);
+        float s = Math.Max(1f, DeviceDpi / 96f);
+        MinimumSize = new Size((int)Math.Round(MinW * s), (int)Math.Round(MinH * s));
+        Relayout();
+    }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
         Relayout();
     }
 
@@ -142,16 +163,52 @@ public sealed class SettingsForm : Form
 
     // ─────────────────────────── 界面 ───────────────────────────
 
-    private void BuildUi()
+    /// <summary>第 0 页：换形象（清单跟着 packs 里有什么走）。</summary>
+    private StackPanel BuildSkinPage()
     {
-        // 最上面放状态：调试时眼睛基本只盯这几行，所以不给它套卡片，直接铺在页面底色上
-        _root.Controls.Add(_status);
-
-        _root.Controls.Add(Card("外观", _scale, _look));
-        _root.Controls.Add(Card("行为", _roam, _behave));
-        _root.Controls.Add(Card("表演一下（调试）", _acts));
-        _root.Controls.Add(Card("系统", _system, _systemButtons, _version));
+        StackPanel page = NewPage();
+        page.Controls.Add(Card("形象", _skins));
+        page.Controls.Add(Card("怎么加新形象", _skinHint));
+        return page;
     }
+
+    /// <summary>第 1 页：大小和显示。</summary>
+    private StackPanel BuildLookPage()
+    {
+        StackPanel page = NewPage();
+        page.Controls.Add(Card("大小", _scale));
+        page.Controls.Add(Card("显示", _look));
+        return page;
+    }
+
+    /// <summary>第 2 页：它平时怎么动、以及手动让它表演一个。</summary>
+    private StackPanel BuildBehavePage()
+    {
+        StackPanel page = NewPage();
+        page.Controls.Add(Card("行动模式", _roam));
+        page.Controls.Add(Card("小动作", _behave));
+        page.Controls.Add(Card("表演一下（调试）", _acts));
+        return page;
+    }
+
+    /// <summary>第 3 页：台词。</summary>
+    private StackPanel BuildLinesPage()
+    {
+        StackPanel page = NewPage();
+        page.Controls.Add(Card("台词", _lineCount, _lines));
+        return page;
+    }
+
+    /// <summary>第 4 页：系统开关和版本。</summary>
+    private StackPanel BuildSystemPage()
+    {
+        StackPanel page = NewPage();
+        page.Controls.Add(Card("系统", _system));
+        page.Controls.Add(Card("关于", _version, _systemButtons));
+        return page;
+    }
+
+    private static StackPanel NewPage() => new() { Gap = 12, PadTop = 0, PadBottom = 12, BackColor = Ui.Page };
 
     private CardPanel Card(string caption, params Control[] content)
     {
@@ -164,6 +221,25 @@ public sealed class SettingsForm : Form
         return card;
     }
 
+    /// <summary>切页：只显示选中的那一页，滚动条回到顶部（不然换到短页会停在半空中）。</summary>
+    private void SelectPage(int index)
+    {
+        if (index < 0 || index >= _pages.Length || index == _page)
+        {
+            return;
+        }
+
+        _page = index;
+        for (int i = 0; i < _pages.Length; i++)
+        {
+            _pages[i].Visible = i == index;
+        }
+
+        _nav.SetSelected(index);
+        _scroll = 0;
+        Relayout();
+    }
+
     private void Wire()
     {
         // 面板上的每一次操作都只是调 PetForm 的 internal 方法 —— 和右键菜单调的是同一批，
@@ -173,6 +249,15 @@ public sealed class SettingsForm : Form
             if (!_quiet)
             {
                 _pet.SetScale(_presets[index].Value);
+            }
+        };
+
+        // 形象列表：点一下就换。换失败 PetForm 会弹中文并保持原样，这里不用再判断
+        _skins.Picked += id =>
+        {
+            if (!_quiet)
+            {
+                _pet.UseSkin(id);
             }
         };
 
@@ -220,23 +305,24 @@ public sealed class SettingsForm : Form
 
         _acts.Clicked += index =>
         {
-            switch (index)
+            if (_quiet || index < 0 || index >= _actKeys.Count)
             {
-                case 0:
-                    _pet.ClimbNow();
-                    break;
-                case 1:
-                    _pet.SwingNow();
-                    break;
-                case 2:
-                    _pet.ThrowNow();
-                    break;
-                case 3:
-                    _pet.ReturnToGround();
-                    break;
-                default:
-                    _pet.SayRandomLine();
-                    break;
+                return;
+            }
+
+            _pet.RunAction(_actKeys[index]);
+        };
+
+        _lines.Clicked += index =>
+        {
+            if (index == 0)
+            {
+                OpenLinesEditor();
+            }
+            else
+            {
+                _pet.ResetLines();
+                _linesWindow?.Reload();
             }
         };
 
@@ -281,191 +367,54 @@ public sealed class SettingsForm : Form
     }
 
     /// <summary>
-    /// 按内容算窗口高度。以前是写死 ClientSize=806 再靠滚动条兜，内容一改就得重新试数字；
-    /// 现在内容多高窗口就多高，超过屏幕才允许滚动。
+    /// 排版：左边导航占满整高，右边从上到下是「状态条 + 当前这一页」。
+    /// 窗口大小变了只重算这些框，不动控件本身。
     /// </summary>
     private void Relayout()
     {
+        if (!IsHandleCreated || _pages == null)
+        {
+            return;
+        }
+
         float s = Ui.S(this);
-        int width = (int)Math.Round(PanelWidth * s);
+        int navW = Math.Min((int)Math.Round(NavWidth * s), Math.Max(1, ClientSize.Width / 2));
         int padX = (int)Math.Round(PadX * s);
-        int inner = Math.Max(1, width - padX * 2);
-        int titleH = (int)Math.Round(TitleH * s);
+        int statusH = (int)Math.Round(StatusH * s);
 
-        int rootH = _root.GetPreferredSize(new Size(inner, 0)).Height;
-        int maxBody = Math.Max((int)(220 * s), Screen.PrimaryScreen!.WorkingArea.Height - titleH - (int)(24 * s));
-        int bodyH = Math.Min(rootH, maxBody);
+        _nav.SetBounds(0, 0, navW, ClientSize.Height);
 
-        ClientSize = new Size(width, titleH + bodyH);
-        _body.SetBounds(0, titleH, width, bodyH);
+        int contentW = Math.Max(1, ClientSize.Width - navW);
+        _status.SetBounds(navW + padX, (int)(10 * s), Math.Max(1, contentW - padX * 2), statusH);
 
-        _scroll = Math.Clamp(_scroll, 0, Math.Max(0, rootH - bodyH));
-        _root.SetBounds(padX, -_scroll, inner, rootH);
+        int top = (int)(10 * s) + statusH;
+        int hostH = Math.Max(1, ClientSize.Height - top - (int)(8 * s));
+        _host.SetBounds(navW, top, contentW, hostH);
+
+        int inner = Math.Max(1, contentW - padX * 2);
+        StackPanel page = _pages[_page];
+        int pageH = page.GetPreferredSize(new Size(inner, 0)).Height;
+        _scroll = Math.Clamp(_scroll, 0, Math.Max(0, pageH - hostH));
+        page.SetBounds(padX, -_scroll, inner, pageH);
     }
 
-    // ─────────────────────────── 绘制 ───────────────────────────
-
-    private Rectangle TitleButtonRect(float s, int index)
-    {
-        int w = (int)(TitleBtnW * s);
-        int h = (int)(TitleBtnH * s);
-        // 从右往左：关闭、最小化，都离窗口边留一点，别贴着圆角
-        int right = Width - (int)(10 * s) - (index + 1) * w - index * (int)(4 * s);
-        return new Rectangle(right, (int)(7 * s), w, h);
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        Graphics g = e.Graphics;
-        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        g.Clear(Ui.Page);
-
-        float s = Ui.S(this);
-        int titleH = (int)(TitleH * s);
-
-        // 标题左边一个小色点，纯装饰，让标题栏不至于空得像记事本
-        int dot = (int)(7 * s);
-        using (var dotBrush = new SolidBrush(Ui.Accent))
-        {
-            g.FillEllipse(dotBrush, new Rectangle((int)(PadX * s), (titleH - dot) / 2, dot, dot));
-        }
-
-        using var titleFont = new Font(Font.FontFamily, Font.Size + 1.5f, FontStyle.Bold, GraphicsUnit.Point);
-        Ui.Text(g, "控制面板", titleFont, Ui.Ink,
-            new Rectangle((int)((PadX + 14) * s), 0, Width, titleH));
-
-        DrawTitleButton(g, s, TitleButtonRect(s, 0), _hotTitle == 0, false);
-        DrawTitleButton(g, s, TitleButtonRect(s, 1), _hotTitle == 1, true);
-    }
-
-    private static void DrawTitleButton(Graphics g, float s, Rectangle r, bool hot, bool close)
-    {
-        if (hot)
-        {
-            Color back = close ? Color.FromArgb(226, 62, 48) : Color.FromArgb(226, 230, 238);
-            Ui.Fill(g, back, r, 7 * s);
-        }
-
-        Color ink = hot && close ? Color.White : Ui.Ink;
-        int cx = r.X + r.Width / 2;
-        int cy = r.Y + r.Height / 2;
-        int arm = (int)(5 * s);
-        using var pen = new Pen(ink, Math.Max(1.2f, 1.2f * s));
-        if (close)
-        {
-            g.DrawLine(pen, cx - arm, cy - arm, cx + arm, cy + arm);
-            g.DrawLine(pen, cx + arm, cy - arm, cx - arm, cy + arm);
-        }
-        else
-        {
-            g.DrawLine(pen, cx - arm, cy, cx + arm, cy);
-        }
-    }
-
-    // ─────────────────────────── 标题栏交互 ───────────────────────────
-
-    private int HitTitleButton(Point p)
-    {
-        float s = Ui.S(this);
-        for (int i = 0; i < 2; i++)
-        {
-            if (TitleButtonRect(s, i).Contains(p))
-            {
-                return i;
-            }
-        }
-
-        return -1;
-    }
-
-    protected override void OnMouseDown(MouseEventArgs e)
-    {
-        base.OnMouseDown(e);
-        if (e.Button != MouseButtons.Left)
-        {
-            return;
-        }
-
-        int button = HitTitleButton(e.Location);
-        if (button == 1)
-        {
-            Close();
-            return;
-        }
-
-        if (button == 0)
-        {
-            WindowState = FormWindowState.Minimized;
-            return;
-        }
-
-        if (e.Y < TitleH * Ui.S(this))
-        {
-            _moving = true;
-            _moveFrom = e.Location;
-        }
-    }
-
-    protected override void OnMouseMove(MouseEventArgs e)
-    {
-        base.OnMouseMove(e);
-
-        int hot = HitTitleButton(e.Location);
-        if (e.Y < TitleH * Ui.S(this) && hot < 0)
-        {
-            hot = -1;
-        }
-
-        if (hot != _hotTitle)
-        {
-            _hotTitle = hot;
-            Cursor = hot >= 0 ? Cursors.Hand : Cursors.Default;
-            Invalidate(new Rectangle(0, 0, Width, (int)(TitleH * Ui.S(this))));
-        }
-
-        if (_moving)
-        {
-            // 用鼠标的屏幕坐标反算窗口位置，而不是累加 Location：
-            // 累加会跟着窗口一起漂，鼠标稍微快一点窗口就追不上。
-            Point now = Cursor.Position;
-            Location = new Point(now.X - _moveFrom.X, now.Y - _moveFrom.Y);
-        }
-    }
-
-    protected override void OnMouseUp(MouseEventArgs e)
-    {
-        base.OnMouseUp(e);
-        _moving = false;
-    }
-
-    protected override void OnMouseLeave(EventArgs e)
-    {
-        base.OnMouseLeave(e);
-        if (!_moving && _hotTitle >= 0)
-        {
-            _hotTitle = -1;
-            Cursor = Cursors.Default;
-            Invalidate(new Rectangle(0, 0, Width, (int)(TitleH * Ui.S(this))));
-        }
-    }
-
-    /// <summary>滚轮：内容比窗口高时才滚。子控件的滚轮会冒泡到这里。</summary>
+    /// <summary>滚轮：当前这一页比窗口高时才滚。子控件的滚轮会冒泡到这里。</summary>
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
         float s = Ui.S(this);
-        int max = Math.Max(0, _root.Height - _body.ClientSize.Height);
+        int max = Math.Max(0, _pages[_page].Height - _host.ClientSize.Height);
         if (max == 0)
         {
             return;
         }
 
-        int step = (int)(36 * s) * Math.Sign(e.Delta);
+        int step = (int)(48 * s) * Math.Sign(e.Delta);
         int next = Math.Clamp(_scroll - step, 0, max);
         if (next != _scroll)
         {
             _scroll = next;
-            _root.Top = -next;
+            _pages[_page].Top = -next;
         }
     }
 
@@ -524,6 +473,20 @@ public sealed class SettingsForm : Form
 
             _scale.SetSelected(picked);
 
+            // 形象列表跟着 packs 里有什么走：刚丢进去的包，面板下一次刷新就会出现
+            _skins.SetItems(_pet.SkinChoices(), _pet.SkinId);
+            _skins.SetSelected(_pet.SkinId);
+            _skinHint.SetValue(0, $"现在用的是「{_pet.CurrentSkinName}」。把形象包文件夹或 zip 丢进 exe 旁边的 packs 文件夹，这里就会多一行。");
+
+            SyncActions();
+            SyncLineSummary();
+
+            // 换了形象：已经开着的台词窗口要跟着换成新形象的那一份，不然改的是上一个形象的台词
+            if (_linesWindow is { IsDisposed: false } linesWindow && linesWindow.SkinId != _pet.SkinId)
+            {
+                linesWindow.Reload();
+            }
+
             _version.SetValue(0, "v" + AppInfo.Version + " • .NET 9 / win-x64");
         }
         finally
@@ -531,6 +494,79 @@ public sealed class SettingsForm : Form
             _quiet = false;
         }
     }
+
+    /// <summary>
+    /// 按形象会哪些动作重建「表演一下」的按钮（3 列）。数量变了窗口高度也要重排，
+    /// 所以只在清单真变了的时候动，不然每 250 毫秒都在抖一下。
+    /// </summary>
+    private void SyncActions()
+    {
+        List<(string Key, string Text)> actions = _pet.PerformanceActions();
+        bool same = actions.Count == _actKeys.Count;
+        if (same)
+        {
+            for (int i = 0; i < actions.Count; i++)
+            {
+                if (_actKeys[i] != actions[i].Key)
+                {
+                    same = false;
+                    break;
+                }
+            }
+        }
+
+        if (!same)
+        {
+            _actKeys.Clear();
+            foreach ((string key, string _) in actions)
+            {
+                _actKeys.Add(key);
+            }
+
+            _acts.SetItems(actions.Select(a => a.Text).ToArray());
+            Relayout();
+        }
+    }
+
+    /// <summary>台词卡片上那行摘要：说话用的是哪个形象、每一类各开了几条。</summary>
+    private void SyncLineSummary()
+    {
+        SkinLines lines = _pet.LinesForEditing();
+        _lineCount.SetValue(0, $"{_pet.CurrentSkinName} · " +
+            $"待机 {On(lines.Idle)}/{lines.Idle.Count} · 摸头 {On(lines.Pat)}/{lines.Pat.Count} · " +
+            $"戳一戳 {On(lines.Poke)}/{lines.Poke.Count}");
+
+        static int On(List<LineEntry> list) => list.Count(l => l.On && !string.IsNullOrWhiteSpace(l.Text));
+    }
+
+    /// <summary>打开台词编辑器（非模态，同一时间只开一个）。</summary>
+    internal void OpenLinesEditor()
+    {
+        if (_linesWindow is { IsDisposed: false })
+        {
+            _linesWindow.Activate();
+            _linesWindow.Reload();
+            return;
+        }
+
+        _linesWindow = new LinesForm(_pet);
+        _linesWindow.FormClosed += (_, _) => _linesWindow = null;
+        _linesWindow.Show();
+    }
+
+    /// <summary>开发用：直接把某一页翻出来（--panelshot 带页码时用）。</summary>
+    internal void ShowPage(int index)
+    {
+        if (index < 0 || index >= _pages.Length || index == _page)
+        {
+            return;
+        }
+
+        SelectPage(index);
+    }
+
+    /// <summary>开发用：把台词编辑器画成一张 PNG（--lineshot）。</summary>
+    public static void RenderLinesPreview(PetForm pet, string path) => LinesForm.RenderPreview(pet, path);
 
     private static string StateText(PetState state) => state switch
     {
@@ -574,11 +610,12 @@ public sealed class SettingsForm : Form
     /// DrawToBitmap 走的是 WM_PRINT，自绘控件会把 OnPaint 的内容原样吐到这张位图上。
     /// 例：DeskPet.exe --panelshot 面板.png
     /// </summary>
-    public static void RenderPreview(PetForm pet, string path)
+    public static void RenderPreview(PetForm pet, string path, int page = 0)
     {
         using var form = new SettingsForm(pet);
         form.Show();
         Application.DoEvents();
+        form.ShowPage(page);
         form.Relayout();
         form.Sync();
         Application.DoEvents();

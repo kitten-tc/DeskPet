@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>DeskPet</RootNamespace>
     <AssemblyName>DeskPet</AssemblyName>
-    <Version>2.7.6</Version>
+    <Version>2.9.1</Version>
     <Product>桌宠</Product>
     <Description>会用四视图转身、按序列帧横走 / 迎面走 / 背身走 / 待机 / 悬空 / 爬墙 / 荡秋千的 Windows 桌面宠物</Description>
     <ApplicationIcon>assets\app.ico</ApplicationIcon>
@@ -37,6 +37,16 @@
     <EmbeddedResource Include="assets\oc_pat\*.png" />
   </ItemGroup>
 
+  <!-- 形象包：编译 / 发布时原样复制到 exe 旁边的 packs 文件夹。
+       丢一个包（文件夹或 zip）进去就能在右键「形象」里选到，不用重编译；exe 里还留着内置那套做兜底。 -->
+  <ItemGroup>
+    <Content Include="packs\**\*.png;packs\**\*.json" Exclude="packs\.cache\**">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+
 </Project>
+
 
 

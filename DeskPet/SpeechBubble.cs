@@ -5,7 +5,7 @@ using System.Text;
 namespace DeskPet;
 
 /// <summary>
-/// 宠物头顶的对话气泡：分层窗口自己画一张圆角白卡片，底部一个小尾巴指着头顶。
+/// 宠物头顶的对话气泡：分层窗口自己画一张圆角卡片，底部一个小尾巴指着头顶。
 ///
 /// v2.7.2 重做，原来那版有三个实打实的问题（用户看到的是"字太大、位置乱跳"）：
 /// 1. 字号乘了两遍缩放 —— 字体按 14×_scale 建，画的时候外面又套了一层 ScaleTransform(_scale)，
@@ -18,19 +18,17 @@ namespace DeskPet;
 /// 现在所有几何量都在设备像素里算：字号只乘一次 s，宽度按真实字宽逐行累加（量多少画多少），
 /// 位置用本次实际尺寸算，窗口尺寸也跟着走。
 /// 顺带：气泡整块鼠标穿透（以前点它会挡住下层窗口的点击），入场有 0.16s 的轻微弹出 + 淡入。
+///
+/// v2.8：外观不再写死。每次说话前把"当前形象"带的 <see cref="SkinBubbleStyle"/> 喂进来
+/// （字体、字色、底/边框色、圆角、内边距、最宽、最多几行、弹出方式、停留时长）。
+/// 形象包没写的项用 <see cref="SkinBubbleStyle"/> 的默认值，而默认值就是以前这套常量，
+/// 所以老包看上去跟以前完全一样。
 /// </summary>
 public sealed class SpeechBubble : LayeredWindow
 {
-    // ── 逻辑尺寸（96 DPI 基准），绘制时统一乘 s ──
+    // ── 默认逻辑尺寸（96 DPI 基准），具体值由 SkinBubbleStyle 决定，这里只是兜底 ──
     private const float FontLogical = 13f;
-    private const float PadXLogical = 13f;
-    private const float PadYLogical = 9f;
-    private const float RadiusLogical = 12f;
-    private const float TailWLogical = 12f;
-    private const float TailHLogical = 8f;
-    private const float MaxTextWidthLogical = 236f;
     private const float MinWidthLogical = 60f;
-    private const float HeadGapLogical = 10f;
 
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 16 };
     private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
@@ -43,12 +41,22 @@ public sealed class SpeechBubble : LayeredWindow
         FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces
     };
 
+    /// <summary>当前形象的气泡外观。默认值 = 原来写死的那套。</summary>
+    private SkinBubbleStyle _style = new();
+
     private string _text = string.Empty;
     private float _s = 1f;
     private float _alpha;
     private float _appear;
     private float _holdLeft;
     private bool _fading;
+
+    // 入场/退场速度：弹出方式决定，OnTick 用
+    private float _appearSeconds = 0.16f;
+    private float _fadeSeconds = 0.28f;
+    private bool _instant;
+    private bool _pop;
+
     private Point _anchor;
 
     private Font? _font;
@@ -56,11 +64,13 @@ public sealed class SpeechBubble : LayeredWindow
     private float _lineH;
     private float _padX;
     private float _padY;
-    private float _tailH;
+    private float _radius;
+    private float _headGap;
     private int _w;
     private int _h;
     private int _tailX;
     private int _tailW;
+    private float _tailH;
 
     public SpeechBubble()
     {
@@ -71,20 +81,41 @@ public sealed class SpeechBubble : LayeredWindow
 
     protected override bool ShowWithoutActivation => true;
 
+    /// <summary>
+    /// 换一套气泡外观。下一句话生效；正在说的那句也立刻按新样子重排（不然改完颜色要等一句话才看得到）。
+    /// </summary>
+    public void ApplyStyle(SkinBubbleStyle? style)
+    {
+        _style = style?.Clone() ?? new SkinBubbleStyle();
+        _font?.Dispose();
+        _font = null;
+
+        if (Visible && _text.Length > 0)
+        {
+            MeasureBubble(_s);
+            EnsureSurface(_w, _h);
+            ClientSize = new Size(_w, _h);
+            Place();
+            RenderFrame();
+        }
+    }
+
     /// <summary>显示一句话。anchorScreen 是尾巴尖要指向的位置（宠物头顶）。scale 只该包含 DPI，不该再乘角色大小。</summary>
     public void ShowText(string text, float scale, Point anchorScreen)
     {
         _text = (text ?? string.Empty).Trim();
         _anchor = anchorScreen;
 
+        ConfigureTiming();
+
         MeasureBubble(Math.Clamp(scale, 0.6f, 3f));
         EnsureSurface(_w, _h);
         ClientSize = new Size(_w, _h); // 必须同步窗框尺寸：位置计算和 UpdateLayeredWindow 都依赖它
 
-        _alpha = 0f;
-        _appear = 0f;
+        _alpha = _instant ? 1f : 0f;
+        _appear = 1f;
         _fading = false;
-        _holdLeft = 2.2f + Math.Min(4f, _text.Length * 0.08f);
+        _holdLeft = _style.HoldSeconds + Math.Min(Math.Max(0f, _style.HoldMaxBonus), _text.Length * Math.Max(0f, _style.HoldPerChar));
 
         Place();
         if (!Visible)
@@ -95,6 +126,16 @@ public sealed class SpeechBubble : LayeredWindow
         RenderFrame();
         _lastMs = _clock.ElapsedMilliseconds;
         _timer.Start();
+    }
+
+    /// <summary>弹出方式与停留时长按包里的设置算一次，ShowText / OnTick 都用这一份。</summary>
+    private void ConfigureTiming()
+    {
+        string mode = _style.AppearMode;
+        _instant = mode is "none" or "instant" or "off";
+        _pop = mode is "pop" or "spring" or "bounce";
+        _appearSeconds = _instant ? 0.001f : _pop ? 0.16f : 0.12f;
+        _fadeSeconds = _instant ? 0.001f : 0.28f;
     }
 
     /// <summary>宠物移动 / 大小变化时让气泡跟着走。</summary>
@@ -136,14 +177,15 @@ public sealed class SpeechBubble : LayeredWindow
         using var g = Graphics.FromImage(probe);
         g.TextRenderingHint = TextRenderingHint.AntiAlias;
 
-        float fontSize = FontLogical * s;
-        if (_font == null || Math.Abs(_font.Size - fontSize) > 0.05f)
+        float fontSize = Math.Clamp(_style.FontSize > 0f ? _style.FontSize : FontLogical, 6f, 96f) * s;
+        string family = ResolveFont(_style.Font);
+        if (_font == null || Math.Abs(_font.Size - fontSize) > 0.05f || !string.Equals(_font.FontFamily.Name, family, StringComparison.OrdinalIgnoreCase))
         {
             _font?.Dispose();
-            _font = new Font("Microsoft YaHei UI", fontSize, FontStyle.Regular, GraphicsUnit.Pixel);
+            _font = new Font(family, fontSize, FontStyle.Regular, GraphicsUnit.Pixel);
         }
 
-        float maxTextW = MaxTextWidthLogical * s;
+        float maxTextW = Math.Clamp(_style.MaxWidth > 0f ? _style.MaxWidth : 236f, 40f, 2000f) * s;
         _lines = WrapLines(g, _font, maxTextW);
 
         float textW = 0f;
@@ -153,21 +195,48 @@ public sealed class SpeechBubble : LayeredWindow
         }
 
         _lineH = _font.GetHeight(g);
-        _padX = PadXLogical * s;
-        _padY = PadYLogical * s;
-        _tailH = TailHLogical * s;
-        _tailW = Math.Max(6, (int)Math.Round(TailWLogical * s));
+        _padX = Math.Max(0f, _style.PadX) * s;
+        _padY = Math.Max(0f, _style.PadY) * s;
+        _radius = Math.Max(0f, _style.Radius) * s;
+        _headGap = Math.Max(0f, _style.HeadGap) * s;
+        _tailH = 8f * s;
+        _tailW = Math.Max(6, (int)Math.Round(12f * s));
 
         float w = Math.Min(maxTextW, textW) + _padX * 2f;
         w = Math.Max(w, MinWidthLogical * s);
-        w = Math.Max(w, _tailW * 2f + RadiusLogical * 2f * s);
+        w = Math.Max(w, _tailW * 2f + _radius * 2f);
 
-        // 宽度取偶数：淡入淡出时不会因为半像素来回抖动
+        // 宽度去小数取偶：淡入淡出时不会因为半像素来回抖动
         _w = Math.Max(8, ((int)Math.Ceiling(w) + 1) / 2 * 2);
         _h = Math.Max(8, (int)Math.Ceiling(_padY * 2f + _lines.Length * _lineH + _tailH));
     }
 
-    /// <summary>按真实字宽贪心折行：中文按字断，英文尽量断在空格。</summary>
+    /// <summary>包里写的字体在这台机器上没有？退回微软雅黑，别让一句字体名把气泡弄成豆腐块。</summary>
+    private static string ResolveFont(string? wanted)
+    {
+        const string fallback = "Microsoft YaHei UI";
+        if (string.IsNullOrWhiteSpace(wanted))
+        {
+            return fallback;
+        }
+
+        string name = wanted.Trim();
+        try
+        {
+            using var probe = new FontFamily(name);
+            return name;
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+
+    /// <summary>
+    /// 按真实字宽贪心折行：中文按字断，英文尽量断在空格。
+    /// 超过 SkinBubbleStyle.MaxLines 的部分收掉，并在最后一行末尾加省略号 ——
+    /// 所以再长的句子也只会变成一张"最多这么多行"的卡片，不会长成顶到屏幕外的长条。
+    /// </summary>
     private string[] WrapLines(Graphics g, Font font, float maxW)
     {
         var lines = new List<string>();
@@ -228,7 +297,31 @@ public sealed class SpeechBubble : LayeredWindow
             lines.Add(string.Empty);
         }
 
+        int maxLines = Math.Clamp(_style.MaxLines > 0 ? _style.MaxLines : 8, 1, 40);
+        if (lines.Count > maxLines)
+        {
+            lines.RemoveRange(maxLines, lines.Count - maxLines);
+            lines[maxLines - 1] = TrimToWidth(g, font, lines[maxLines - 1] + "…", maxW);
+        }
+
         return lines.ToArray();
+    }
+
+    /// <summary>把一行截到能放进 maxW，末尾保留省略号（给"行数到上限"的那一行用）。</summary>
+    private string TrimToWidth(Graphics g, Font font, string line, float maxW)
+    {
+        if (g.MeasureString(line, font, PointF.Empty, _fmt).Width <= maxW)
+        {
+            return line;
+        }
+
+        string body = line.TrimEnd('…');
+        while (body.Length > 1 && g.MeasureString(body + "…", font, PointF.Empty, _fmt).Width > maxW)
+        {
+            body = body.Substring(0, body.Length - 1);
+        }
+
+        return body + "…";
     }
 
     // ─────────────────────────── 位置 ───────────────────────────
@@ -243,15 +336,14 @@ public sealed class SpeechBubble : LayeredWindow
         var area = Screen.FromPoint(_anchor).WorkingArea;
 
         int x = _anchor.X - _w / 2;
-        int y = _anchor.Y - (int)Math.Round(HeadGapLogical * _s) - _h;
+        int y = _anchor.Y - (int)Math.Round(_headGap) - _h;
 
         x = Math.Clamp(x, area.Left + 4, Math.Max(area.Left + 4, area.Right - _w - 4));
         y = Math.Clamp(y, area.Top + 4, Math.Max(area.Top + 4, area.Bottom - _h - 4));
 
         // 贴到屏幕边被夹住时，把尾巴左右挪去对准头顶，而不是让整个气泡歪在一边
-        float r = RadiusLogical * _s;
-        float minTail = r + _tailW / 2f + 2f * _s;
-        float maxTail = _w - r - _tailW / 2f - 2f * _s;
+        float minTail = _radius + _tailW / 2f + 2f * _s;
+        float maxTail = _w - _radius - _tailW / 2f - 2f * _s;
         _tailX = (int)Math.Round(Math.Clamp(_anchor.X - x, minTail, Math.Max(minTail, maxTail)));
 
         MoveTo(x, y);
@@ -269,8 +361,8 @@ public sealed class SpeechBubble : LayeredWindow
         float bodyH = height - _tailH;
         using GraphicsPath path = BuildBodyPath(width, bodyH);
 
-        // 入场：绕尾巴尖从 96% 弹到 100%，只有 0.16s，看不出"变尺寸"
-        float k = 0.96f + 0.04f * _appear;
+        // 入场：绕尾巴尖从 96% 弹到 100%，只有 0.16s，看不出"变尺寸"。fade / none 不动尺寸。
+        float k = _pop ? 0.96f + 0.04f * _appear : 1f;
         GraphicsState state = g.Save();
         if (k < 0.9995f)
         {
@@ -278,6 +370,11 @@ public sealed class SpeechBubble : LayeredWindow
             g.ScaleTransform(k, k);
             g.TranslateTransform(-_tailX, -height);
         }
+
+        Color back1 = SkinBubbleStyle.ParseColor(_style.BackColor, Color.White);
+        Color back2 = SkinBubbleStyle.ParseColor(_style.BackColor2, Color.FromArgb(246, 249, 253));
+        Color borderColor = SkinBubbleStyle.ParseColor(_style.BorderColor, Color.FromArgb(208, 214, 224));
+        Color textColor = SkinBubbleStyle.ParseColor(_style.TextColor, Color.FromArgb(54, 56, 68));
 
         // 两层淡投影代替模糊：GDI+ 没有便宜的模糊，两层错位足够"浮起来"
         using (var soft = new SolidBrush(Color.FromArgb((int)(26 * _alpha), 10, 14, 22)))
@@ -300,20 +397,20 @@ public sealed class SpeechBubble : LayeredWindow
         var bodyRect = new RectangleF(-2f, -2f, width + 4f, bodyH + 4f);
         using (var fill = new LinearGradientBrush(
                    bodyRect,
-                   Color.FromArgb((int)(253 * _alpha), 255, 255, 255),
-                   Color.FromArgb((int)(250 * _alpha), 246, 249, 253),
+                   Color.FromArgb((int)(253 * _alpha), back1),
+                   Color.FromArgb((int)(250 * _alpha), back2),
                    LinearGradientMode.Vertical))
         {
             g.FillPath(fill, path);
         }
 
-        using (var border = new Pen(Color.FromArgb((int)(120 * _alpha), 208, 214, 224), 1f))
+        using (var border = new Pen(Color.FromArgb((int)(120 * _alpha), borderColor), 1f))
         {
             border.Alignment = PenAlignment.Inset;
             g.DrawPath(border, path);
         }
 
-        using (var textBrush = new SolidBrush(Color.FromArgb((int)(255 * _alpha), 54, 56, 68)))
+        using (var textBrush = new SolidBrush(Color.FromArgb((int)(255 * _alpha), textColor)))
         {
             float y = _padY;
             foreach (string line in _lines)
@@ -328,19 +425,34 @@ public sealed class SpeechBubble : LayeredWindow
 
     private GraphicsPath BuildBodyPath(float w, float bodyH)
     {
-        float r = Math.Min(RadiusLogical * _s, Math.Min(w, bodyH) / 2f);
+        float r = Math.Min(_radius, Math.Min(w, bodyH) / 2f);
         float cx = _tailX;
         float halfTail = _tailW / 2f;
         var path = new GraphicsPath();
-        path.AddArc(0f, 0f, r * 2f, r * 2f, 180f, 90f);
-        path.AddArc(w - r * 2f, 0f, r * 2f, r * 2f, 270f, 90f);
-        path.AddArc(w - r * 2f, bodyH - r * 2f, r * 2f, r * 2f, 0f, 90f);
-        path.AddLine(w - r, bodyH, cx + halfTail, bodyH);
-        path.AddLine(cx + halfTail, bodyH, cx, bodyH + _tailH);
-        path.AddLine(cx, bodyH + _tailH, cx - halfTail, bodyH);
-        path.AddLine(cx - halfTail, bodyH, r, bodyH);
-        path.AddArc(0f, bodyH - r * 2f, r * 2f, r * 2f, 90f, 90f);
-        path.CloseFigure();
+        if (r <= 0.5f)
+        {
+            // 包里把圆角写成 0：就是一块方卡片，也要能画
+            path.AddRectangle(new RectangleF(0f, 0f, w, bodyH));
+        }
+        else
+        {
+            path.AddArc(0f, 0f, r * 2f, r * 2f, 180f, 90f);
+            path.AddArc(w - r * 2f, 0f, r * 2f, r * 2f, 270f, 90f);
+            path.AddArc(w - r * 2f, bodyH - r * 2f, r * 2f, r * 2f, 0f, 90f);
+            path.AddLine(w - r, bodyH, r, bodyH);
+            path.AddArc(0f, bodyH - r * 2f, r * 2f, r * 2f, 90f, 90f);
+            path.CloseFigure();
+        }
+
+        // 尾巴单独一条闭合路径：方卡片的边框上也能长出一个小尖
+        using var tail = new GraphicsPath();
+        tail.AddPolygon(new[]
+        {
+            new PointF(cx - halfTail, bodyH - 0.5f),
+            new PointF(cx + halfTail, bodyH - 0.5f),
+            new PointF(cx, bodyH + _tailH)
+        });
+        path.AddPath(tail, false);
         return path;
     }
 
@@ -354,12 +466,12 @@ public sealed class SpeechBubble : LayeredWindow
 
         if (_appear < 1f)
         {
-            _appear = Math.Min(1f, _appear + dt / 0.16f);
+            _appear = Math.Min(1f, _appear + dt / _appearSeconds);
         }
 
         if (_fading)
         {
-            _alpha -= dt / 0.28f;
+            _alpha -= dt / _fadeSeconds;
             if (_alpha <= 0f)
             {
                 _alpha = 0f;
@@ -385,11 +497,13 @@ public sealed class SpeechBubble : LayeredWindow
     /// 离屏预览：把气泡按给定缩放画到一张深色底图上存盘。
     /// 和 --panelshot 同一个思路 —— 全屏玩游戏时截不到屏，改外观得有个不开窗就能核对的办法。
     /// </summary>
-    internal static void SavePreview(string text, string path, float scale)
+    internal static void SavePreview(string text, string path, float scale, SkinBubbleStyle? style = null)
     {
         var bubble = new SpeechBubble();
+        bubble._style = style?.Clone() ?? new SkinBubbleStyle();
         bubble._text = text;
         bubble._s = scale;
+        bubble.ConfigureTiming();
         bubble.MeasureBubble(scale);
         bubble._tailX = bubble._w / 2; // 预览图里尾巴居中，和真的贴边时不一样
         bubble._alpha = 1f;

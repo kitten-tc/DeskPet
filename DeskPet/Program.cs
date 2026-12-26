@@ -13,6 +13,103 @@ internal static class Program
             return;
         }
 
+        // 一条命令把一堆图装成合规形象包：缺图 / 尺寸不对就失败，绝不产出半成品
+        // 例：DeskPet.exe --make-pack "D:\我的形象\小蓝" 小蓝
+        //     DeskPet.exe --make-pack "D:\我的形象\小蓝" 小蓝 --force
+        if (args.Length >= 2 && args[0] == "--make-pack")
+        {
+            string? wantName = args.Length >= 3 && !args[2].StartsWith("--") ? args[2] : null;
+            bool force = Array.IndexOf(args, "--force") >= 0;
+            int code = PackBuilder.Build(args[1], wantName, force, out string packReport);
+            Emit(packReport);
+            Environment.ExitCode = code;
+            return;
+        }
+
+        // 开发/自检用：把 packs 里的包挨个扫一遍，看谁能用、谁哪里不对（不启动桌宠）
+        // 例：DeskPet.exe --check-packs
+        if (args.Length >= 1 && args[0] == "--check-packs")
+        {
+            Emit(SkinCatalog.Describe());
+            return;
+        }
+
+        // 开发用：给形象包做体检 / 补 skin.json / 重做托盘头像（不启动桌宠）
+        // 例：DeskPet.exe --build-skin "E:\桌宠\DeskPet\packs\银瞳"
+        if (args.Length >= 2 && args[0] == "--build-skin")
+        {
+            string dir = Path.GetFullPath(args[1]);
+            string report;
+            try
+            {
+                report = SkinTool.Build(dir);
+            }
+            catch (Exception ex)
+            {
+                report = "形象包处理失败：" + ex.Message;
+            }
+
+            try
+            {
+                System.IO.Directory.CreateDirectory(dir);
+                File.WriteAllText(Path.Combine(dir, "skin-build-log.txt"), report, System.Text.Encoding.UTF8);
+            }
+            catch
+            {
+                // 日志写不进去不影响屏幕上的结论
+            }
+
+            Emit(report);
+            return;
+        }
+
+        // 开发/验证用：指定这次用哪个形象（包文件夹、zip，或者 packs 里的 id）
+        // 例：DeskPet.exe --skin 银瞳 --preview out.png
+        string? skinArg = ArgValue(args, "--skin");
+        if (skinArg != null)
+        {
+            SkinDefinition? skin;
+            if (Directory.Exists(skinArg) || File.Exists(skinArg))
+            {
+                skin = SkinCatalog.LoadFromPath(Path.GetFullPath(skinArg), out string? error);
+                if (skin == null)
+                {
+                    Emit("形象读不出来：" + error);
+                    return;
+                }
+            }
+            else
+            {
+                skin = SkinCatalog.Resolve(skinArg);
+            }
+
+            SkinCatalog.SetCurrent(skin);
+
+            // 外部包先体检：少图、放错层、尺寸不对，直接说清楚，不画个歪的出来
+            if (!skin.IsBuiltIn)
+            {
+                List<string> problems = PackValidator.Check(skin);
+                if (problems.Count > 0)
+                {
+                    Emit("这个形象包用不了：\n· " + string.Join("\n· ", problems));
+                    return;
+                }
+            }
+
+            try
+            {
+                SpriteAssets.Reload(skin);
+            }
+            catch (Exception ex)
+            {
+                Emit("形象读不出来：" + ex.Message);
+                return;
+            }
+
+            // 把 --skin 和它的值摘掉，后面的参数还按原来的位置读（--preview 之类）
+            args = RemovePair(args, "--skin");
+        }
+
         // 开发用：把各状态渲染成一张对照图（不启动桌宠）
         // 例：DeskPet.exe --preview out.png
         if (args.Length >= 2 && args[0] == "--preview")
@@ -177,11 +274,128 @@ internal static class Program
         }
 
         // 开发用：把控制面板画成一张 PNG（不用截屏，游戏全屏时也能核对外观）
-        // 例：DeskPet.exe --panelshot 面板.png
+        // 例：DeskPet.exe --panelshot 面板.png [页码 0~4]
         if (Array.IndexOf(args, "--panelshot") >= 0 && args.Length >= 2)
         {
-            string shotPath = args[Array.IndexOf(args, "--panelshot") + 1];
-            SettingsForm.RenderPreview(pet, shotPath);
+            int at = Array.IndexOf(args, "--panelshot");
+            string shotPath = args[at + 1];
+            int page = 0;
+            if (args.Length > at + 2)
+            {
+                int.TryParse(args[at + 2], out page);
+            }
+
+            SettingsForm.RenderPreview(pet, shotPath, page);
+            return;
+        }
+
+        // 开发用：来回换形象 N 次，每换一次报一行内存，看会不会越换越大
+        // 例：DeskPet.exe --skin-stress 10
+        if (Array.IndexOf(args, "--skin-stress") >= 0)
+        {
+            int at = Array.IndexOf(args, "--skin-stress");
+            int rounds = 10;
+            if (args.Length > at + 1)
+            {
+                int.TryParse(args[at + 1], out rounds);
+            }
+
+            SkinStress.Run(pet, Math.Clamp(rounds, 1, 50));
+            return;
+        }
+
+        // 开发用：不开界面，直接把当前形象换成指定 id 并保存（验"换完重启还是它"）
+        // 例：DeskPet.exe --skin-use 银瞳二号
+        if (Array.IndexOf(args, "--skin-use") >= 0 && args.Length >= 2)
+        {
+            int at = Array.IndexOf(args, "--skin-use");
+            pet.UseSkin(args[at + 1]);
+            return;
+        }
+
+        // 开发用：把右键菜单真的弹出来再截整屏，核对菜单里列了哪些形象、哪一项带勾
+        // 例：DeskPet.exe --skin-menu 菜单.png [停留毫秒]
+        if (Array.IndexOf(args, "--skin-menu") >= 0 && args.Length >= 2)
+        {
+            int at = Array.IndexOf(args, "--skin-menu");
+            int hold = 1200;
+            if (args.Length > at + 2)
+            {
+                int.TryParse(args[at + 2], out hold);
+            }
+
+            pet.ShowMenuPreview(args[at + 1], hold);
+            return;
+        }
+
+        // 开发用：打印当前形象三类台词（含开关），核对"包里写的 / 用户改过的 / 默认的"到底用了哪份
+        // 例：DeskPet.exe --lines
+        if (Array.IndexOf(args, "--lines") >= 0)
+        {
+            SkinLines lines = pet.LinesForEditing();
+            Emit("当前形象：" + pet.SkinId + "（" + pet.CurrentSkinName + "）");
+            Emit("待机：");
+            foreach (LineEntry line in lines.Idle)
+            {
+                Emit((line.On ? "  [x] " : "  [ ] ") + line.Text);
+            }
+
+            Emit("摸头：");
+            foreach (LineEntry line in lines.Pat)
+            {
+                Emit((line.On ? "  [x] " : "  [ ] ") + line.Text);
+            }
+
+            Emit("戳一戳：");
+            foreach (LineEntry line in lines.Poke)
+            {
+                Emit((line.On ? "  [x] " : "  [ ] ") + line.Text);
+            }
+
+            return;
+        }
+
+        // 开发用：把当前形象的台词恢复成"包里的 → 程序默认"
+        // 例：DeskPet.exe --lines-reset
+        if (Array.IndexOf(args, "--lines-reset") >= 0)
+        {
+            pet.ResetLines();
+            Emit("台词已恢复默认。");
+            return;
+        }
+
+        // 开发用：导出台词 / 导入台词
+        // 例：DeskPet.exe --lines-export 台词.json
+        if (Array.IndexOf(args, "--lines-export") >= 0 && args.Length >= 2)
+        {
+            int at = Array.IndexOf(args, "--lines-export");
+            pet.ExportLines(args[at + 1]);
+            Emit("已导出：" + args[at + 1]);
+            return;
+        }
+
+        if (Array.IndexOf(args, "--lines-import") >= 0 && args.Length >= 2)
+        {
+            int at = Array.IndexOf(args, "--lines-import");
+            try
+            {
+                pet.ApplyLines(pet.ImportLines(args[at + 1]));
+                Emit("已导入：" + args[at + 1]);
+            }
+            catch (Exception ex)
+            {
+                Emit("导入失败：" + ex.Message);
+            }
+
+            return;
+        }
+
+        // 开发用：把台词编辑器画成一张 PNG，核对界面排版
+        // 例：DeskPet.exe --lineshot 台词.png
+        if (Array.IndexOf(args, "--lineshot") >= 0 && args.Length >= 2)
+        {
+            int at = Array.IndexOf(args, "--lineshot");
+            LinesForm.RenderPreview(pet, args[at + 1]);
             return;
         }
 
@@ -190,7 +404,7 @@ internal static class Program
         if (Array.IndexOf(args, "--bubbleshot") >= 0 && args.Length >= 3)
         {
             int at = Array.IndexOf(args, "--bubbleshot");
-            SpeechBubble.SavePreview(args[at + 2], args[at + 1], 1.0f);
+            SpeechBubble.SavePreview(args[at + 2], args[at + 1], 1.0f, SkinCatalog.Current.Bubble);
             return;
         }
 
@@ -200,7 +414,8 @@ internal static class Program
             SpeechBubble.SavePreview(
                 "今天在整理代码的时候发现，很多事情其实不是做不到，只是没人告诉你第一步该怎么走",
                 args[at + 1],
-                1.0f);
+                1.0f,
+                SkinCatalog.Current.Bubble);
             return;
         }
 
@@ -267,6 +482,54 @@ internal static class Program
         // 每次重新 OpenStandardOutput：AttachConsole 之前取到的句柄是无效的
         using var stdout = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true };
         stdout.WriteLine(line);
+    }
+
+    /// <summary>取 --参数 后面那个值，没有就返回 null。</summary>
+    private static string? ArgValue(string[] args, string name)
+    {
+        int at = Array.IndexOf(args, name);
+        return at >= 0 && at + 1 < args.Length ? args[at + 1] : null;
+    }
+
+    /// <summary>把「--参数 值」这两项从参数表里去掉，剩下的还按老位置读。</summary>
+    private static string[] RemovePair(string[] args, string name)
+    {
+        int at = Array.IndexOf(args, name);
+        if (at < 0 || at + 1 >= args.Length)
+        {
+            return args;
+        }
+
+        var rest = new List<string>(args.Length - 2);
+        rest.AddRange(args.Take(at));
+        rest.AddRange(args.Skip(at + 2));
+        return rest.ToArray();
+    }
+
+    /// <summary>把一段文字给出去：能重定向就写标准输出，接着控制台就写到控制台，都没有就弹窗。</summary>
+    internal static void Emit(string text)
+    {
+        if (NativeMethods.IsStandardOutputRedirected())
+        {
+            WriteLine(text);
+            return;
+        }
+
+        if (NativeMethods.AttachConsole(NativeMethods.AttachParentProcess))
+        {
+            try
+            {
+                WriteLine(text);
+            }
+            finally
+            {
+                NativeMethods.FreeConsole();
+            }
+
+            return;
+        }
+
+        MessageBox.Show(text, "桌宠", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private static void ShowError(Exception? ex)

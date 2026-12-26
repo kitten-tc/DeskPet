@@ -87,6 +87,24 @@ internal static class Ui
         TextRenderer.DrawText(g, text, font, bounds, color, flags);
     }
 
+    /// <summary>
+    /// 画一行文字，太长就用省略号收掉（不自动换行）。
+    /// 台词编辑器里一行一条台词要用它：句子再长也不能把卡片撑破。
+    /// </summary>
+    public static void TextClip(Graphics g, string text, Font font, Color color, Rectangle bounds,
+        ContentAlignment align = ContentAlignment.MiddleLeft)
+    {
+        TextFormatFlags flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix
+            | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
+        flags |= align switch
+        {
+            ContentAlignment.MiddleCenter => TextFormatFlags.HorizontalCenter,
+            ContentAlignment.MiddleRight => TextFormatFlags.Right,
+            _ => TextFormatFlags.Left
+        };
+        TextRenderer.DrawText(g, text, font, bounds, color, flags);
+    }
+
     /// <summary>两色按 t 插值，用于开关滑块的开启/关闭过渡。</summary>
     public static Color Mix(Color a, Color b, float t)
     {
@@ -129,6 +147,12 @@ internal sealed class StackPanel : Panel
         int count = 0;
         foreach (Control child in Controls)
         {
+            // 藏起来的不占位置：台词窗口三类卡片只显示一类，藏起来那两张不能还占着空间
+            if (!child.Visible)
+            {
+                continue;
+            }
+
             total += child.GetPreferredSize(new Size(inner, 0)).Height;
             count++;
         }
@@ -150,6 +174,11 @@ internal sealed class StackPanel : Panel
         int gap = (int)(Gap * s);
         foreach (Control child in Controls)
         {
+            if (!child.Visible)
+            {
+                continue;
+            }
+
             int h = child.GetPreferredSize(new Size(w, 0)).Height;
             child.SetBounds(0, y, w, h);
             y += h + gap;
@@ -710,7 +739,7 @@ internal sealed class ButtonBar : Control
     private const float GapX = 8f;
     private const float GapY = 6f;
 
-    private readonly string[] _items;
+    private string[] _items;
     private RectangleF[] _rects = Array.Empty<RectangleF>();
     private int _measuredWidth = -1;
     private int _danger = -1;
@@ -727,6 +756,27 @@ internal sealed class ButtonBar : Control
             | ControlStyles.SupportsTransparentBackColor, true);
         BackColor = Color.Transparent;
     }
+
+    /// <summary>
+    /// 换一批按钮（按 key 重建"表演一下"用：换了个不会爬墙的形象，这一项就不该还摆在那儿）。
+    /// 顺手把悬停/按下状态清掉，免得停在已经不存在的按钮上。
+    /// </summary>
+    public void SetItems(params string[] items)
+    {
+        if (_items.Length == items.Length && _items.SequenceEqual(items))
+        {
+            return;
+        }
+
+        _items = items;
+        _hot = -1;
+        _down = -1;
+        _measuredWidth = -1;
+        Invalidate();
+    }
+
+    /// <summary>现在按钮有几项（点一下回调的下标范围）。</summary>
+    public int Count => _items.Length;
 
     /// <summary>
     /// 固定列数（0 = 按内容宽度自动换行）。设成 3 时按钮等宽地排成 3 列，
@@ -935,6 +985,329 @@ internal sealed class InfoList : Control
 
             Ui.Text(g, _values[i], Font, Ui.Dim,
                 new Rectangle((int)(2 * s) + labelW, y, Width - (int)(4 * s) - labelW, rowH));
+        }
+    }
+}
+
+
+/// <summary>
+/// 左侧分类导航：一列大条目（形象 / 外观 / 行为 / 台词 / 系统），选中的那条铺一块淡蓝圆角。
+///
+/// 为什么改成一列：功能一多，原来那种"从上往下一条条卡片"的排法只能越接越长，
+/// 窗口要么高过屏幕、要么天天滚动条伺候。分类之后每一页只放一块内容，窗口也就成了正常比例。
+/// </summary>
+internal sealed class NavList : Control
+{
+    public const int ItemH = 42;
+    private const int PadTop = 14;
+    private const int PadX = 12;
+
+    private string[] _items = Array.Empty<string>();
+    private int _selected;
+    private int _hot = -1;
+
+    public event Action<int>? Selected;
+
+    public NavList()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+            | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        BackColor = Ui.Card;
+    }
+
+    public void SetItems(params string[] items)
+    {
+        if (_items.SequenceEqual(items))
+        {
+            return;
+        }
+
+        _items = items;
+        _hot = -1;
+        Invalidate();
+    }
+
+    public void SetSelected(int index)
+    {
+        if (_selected == index || index < 0 || index >= _items.Length)
+        {
+            return;
+        }
+
+        _selected = index;
+        Invalidate();
+    }
+
+    private int ItemTop(int index, float s) => (int)((PadTop + index * ItemH) * s);
+
+    private int HitItem(int y)
+    {
+        float s = Ui.S(this);
+        int idx = (int)((y - PadTop * s) / (ItemH * s));
+        return idx >= 0 && idx < _items.Length ? idx : -1;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float s = Ui.S(this);
+
+        g.Clear(Ui.Card);
+        // 右侧一条细线，把导航和内容区分开（不画这条时两片浅色界线糊在一起）
+        Ui.Fill(g, Ui.Line, new RectangleF(Width - Math.Max(1f, s), 0, Math.Max(1f, s), Height), 0);
+
+        int padX = (int)(PadX * s);
+        int itemH = (int)(ItemH * s);
+        using var bold = new Font(Font, FontStyle.Bold);
+
+        for (int i = 0; i < _items.Length; i++)
+        {
+            int y = ItemTop(i, s);
+            var row = new RectangleF(padX, y + (int)(2 * s), Width - padX * 2, itemH - (int)(4 * s));
+            bool on = i == _selected;
+
+            if (on)
+            {
+                Ui.Fill(g, Ui.AccentSoft, row, 9 * s);
+                // 左边一小条实色，眼睛不用找也知道现在停在哪一页
+                Ui.Fill(g, Ui.Accent, new RectangleF(row.X + 4 * s, row.Y + 11 * s, 3.2f * s, row.Height - 22 * s), 1.6f * s);
+            }
+            else if (i == _hot)
+            {
+                Ui.Fill(g, Color.FromArgb(9, 20, 30, 60), row, 9 * s);
+            }
+
+            Ui.Text(g, _items[i], on ? bold : Font, on ? Ui.Accent : Ui.Ink,
+                new Rectangle((int)((PadX + 18) * s), y, Width - (int)((PadX + 18) * s) - padX, itemH));
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        int idx = HitItem(e.Y);
+        if (idx != _hot)
+        {
+            _hot = idx;
+            Cursor = idx >= 0 ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (_hot >= 0)
+        {
+            _hot = -1;
+            Cursor = Cursors.Default;
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left)
+        {
+            return;
+        }
+
+        int idx = HitItem(e.Y);
+        if (idx >= 0 && idx != _selected)
+        {
+            _selected = idx;
+            Invalidate();
+            Selected?.Invoke(idx);
+        }
+    }
+}
+
+///
+/// <summary>
+/// 形象列表：一行一个形象，左边小头像、名字、版本号和来源，选中的那行铺淡蓝 + 右侧"使用中"。
+///
+/// 这里每行是一个圆角小圆头像 + 两行字，自绘比拼原生控件省事，也和面板其它控件的样式一致。
+/// 头像的位图由 PetForm 管（它缓存、它释放），这里只负责画。
+/// </summary>
+internal sealed class SkinList : Control
+{
+    public const int RowH = 54;
+
+    private List<SkinChoice> _items = new();
+    private string _selectedId = "";
+    private int _hot = -1;
+
+    public event Action<string>? Picked;
+
+    public SkinList()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+            | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw
+            | ControlStyles.SupportsTransparentBackColor, true);
+        BackColor = Color.Transparent;
+    }
+
+    /// <summary>换一批数据。内容没变就只更新选中项，免得每 250 毫秒重画一遍。</summary>
+    public void SetItems(IReadOnlyList<SkinChoice> items, string selectedId)
+    {
+        bool same = items.Count == _items.Count;
+        if (same)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                SkinChoice a = items[i];
+                SkinChoice b = _items[i];
+                if (a.Id != b.Id || a.Name != b.Name || a.Version != b.Version
+                    || a.Source != b.Source || !ReferenceEquals(a.Thumb, b.Thumb))
+                {
+                    same = false;
+                    break;
+                }
+            }
+        }
+
+        if (!same)
+        {
+            _items = new List<SkinChoice>(items);
+            _hot = -1;
+            Invalidate();
+        }
+
+        SetSelected(selectedId);
+    }
+
+    public void SetSelected(string id)
+    {
+        if (_selectedId == id)
+        {
+            return;
+        }
+
+        _selectedId = id;
+        Invalidate();
+    }
+
+    public override Size GetPreferredSize(Size proposed)
+    {
+        float s = Ui.S(this);
+        int w = proposed.Width > 0 ? proposed.Width : Math.Max(1, ClientSize.Width);
+        return new Size(w, (int)(RowH * Math.Max(1, _items.Count) * s));
+    }
+
+    private int HitRow(int y)
+    {
+        float s = Ui.S(this);
+        int row = (int)(y / (RowH * s));
+        return row >= 0 && row < _items.Count ? row : -1;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float s = Ui.S(this);
+
+        if (_items.Count == 0)
+        {
+            Ui.Text(g, "没有找到形象包", Font, Ui.Dim, new Rectangle(0, 0, Width, (int)(RowH * s)));
+            return;
+        }
+
+        int rowH = (int)(RowH * s);
+        int thumb = (int)(40 * s);
+        using var nameFont = new Font(Font, FontStyle.Bold);
+        using var smallFont = new Font(Font.FontFamily, Font.Size - 0.5f, FontStyle.Regular, GraphicsUnit.Point);
+
+        for (int i = 0; i < _items.Count; i++)
+        {
+            SkinChoice item = _items[i];
+            int y = i * rowH;
+            bool on = string.Equals(item.Id, _selectedId, StringComparison.OrdinalIgnoreCase);
+
+            if (on)
+            {
+                Ui.Fill(g, Ui.AccentSoft, new RectangleF(0, y + 1, Width, rowH - 2), 9 * s);
+            }
+            else if (i == _hot)
+            {
+                Ui.Fill(g, Color.FromArgb(9, 20, 30, 60), new RectangleF(0, y + 1, Width, rowH - 2), 9 * s);
+            }
+
+            // 头像：圆角裁一张，没图就画个浅灰圆块占位
+            int tx = (int)(8 * s);
+            int ty = y + (rowH - thumb) / 2;
+            var slot = new RectangleF(tx, ty, thumb, thumb);
+            if (item.Thumb != null)
+            {
+                using GraphicsPath clip = Ui.Round(slot, 10 * s);
+                GraphicsState state = g.Save();
+                g.SetClip(clip);
+                g.DrawImage(item.Thumb, slot);
+                g.Restore(state);
+            }
+            else
+            {
+                Ui.Fill(g, Ui.Track, slot, 10 * s);
+            }
+
+            int textLeft = tx + thumb + (int)(12 * s);
+            int right = (int)(10 * s);
+            int versionW = (int)(60 * s);
+            Ui.Text(g, item.Name, nameFont, on ? Ui.Ink : Ui.Ink,
+                new Rectangle(textLeft, y + (int)(7 * s), Width - textLeft - right - versionW, (int)(20 * s)));
+            Ui.Text(g, "v" + item.Version, smallFont, Ui.Sub,
+                new Rectangle(Width - right - versionW, y + (int)(8 * s), versionW, (int)(18 * s)),
+                ContentAlignment.MiddleRight);
+
+            string sub = on ? item.Source + " · 使用中" : item.Source;
+            Ui.Text(g, sub, smallFont, on ? Ui.Accent : Ui.Dim,
+                new Rectangle(textLeft, y + (int)(27 * s), Width - textLeft - right, (int)(18 * s)));
+
+            // 行与行之间一条极淡的分隔线，最后一行的下面不画
+            if (i < _items.Count - 1)
+            {
+                Ui.Fill(g, Ui.Line, new RectangleF(textLeft, y + rowH - 1, Width - textLeft - right, Math.Max(1f, s)), 0);
+            }
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        int row = HitRow(e.Y);
+        if (row != _hot)
+        {
+            _hot = row;
+            Cursor = row >= 0 ? Cursors.Hand : Cursors.Default;
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (_hot >= 0)
+        {
+            _hot = -1;
+            Cursor = Cursors.Default;
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button != MouseButtons.Left)
+        {
+            return;
+        }
+
+        int row = HitRow(e.Y);
+        if (row >= 0 && row < _items.Count)
+        {
+            Picked?.Invoke(_items[row].Id);
         }
     }
 }

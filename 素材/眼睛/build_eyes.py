@@ -139,7 +139,13 @@ def build_one(src_path, base_path, dots_path):
 
 
 def main():
+    global ASSETS, OUT
     which = sys.argv[1] if len(sys.argv) > 1 else 'all'
+    # 可选：指定素材目录 / 输出目录，这样形象包（skins\xxx）也能直接复用这套算法
+    if len(sys.argv) > 2:
+        ASSETS = os.path.abspath(sys.argv[2])
+    if len(sys.argv) > 3:
+        OUT = os.path.abspath(sys.argv[3])
     os.makedirs(OUT, exist_ok=True)
     jobs = []
     if which in ('oc4', 'all'):
